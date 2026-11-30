@@ -1,0 +1,8 @@
+[diag] genie complete id=NoteId(d9bc5660-9e95-4187-bb06-fefc24781df2) elapsed=522
+[diag] genie defer fired id=NoteId(d9bc5660-9e95-4187-bb06-fefc24781df2)
+[diag] minimize_note id=NoteId(d9bc5660-9e95-4187-bb06-fefc24781df2) committed=true
+[diag] defer remove_window called
+[diag] genie complete id=NoteId(d9bc5660-9e95-4187-bb06-fefc24781df2) elapsed=522
+[diag] genie defer fired id=NoteId(d9bc5660-9e95-4187-bb06-fefc24781df2)
+[diag] minimize_note id=NoteId(d9bc5660-9e95-4187-bb06-fefc24781df2) committed=true
+[diag] defer remove_window called
