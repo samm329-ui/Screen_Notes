@@ -18,7 +18,7 @@ use screen_notes_domain::{
 };
 use screen_notes_platform::{
     cursor_position, dock_bounds_for, left_button_down, move_window, note_window_title,
-    place_new_note, set_always_on_top, start_window_drag, start_window_resize, window_bounds,
+    place_new_note, set_always_on_top, start_window_drag, window_bounds,
 };
 use screen_notes_services::ScreenNotesService;
 use screen_notes_storage::{Database, SaveState};
@@ -598,6 +598,12 @@ impl Render for DockView {
 // Note window
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct ResizeGesture {
+    cursor: (f32, f32),
+    size: (f32, f32),
+}
+
 struct NoteView {
     id: NoteId,
     focus_handle: FocusHandle,
@@ -639,6 +645,7 @@ struct NoteView {
     expanded: bool,
     folders: Vec<NoteFolder>,
     folder_label: String,
+    resizing: Option<ResizeGesture>,
 }
 
 impl NoteView {
@@ -689,6 +696,7 @@ impl NoteView {
             expanded,
             folders,
             folder_label,
+            resizing: None,
         };
         view.start_caret_blink(cx);
         view
@@ -828,11 +836,47 @@ impl NoteView {
         }
     }
 
-    fn begin_native_resize(&mut self, cx: &mut Context<Self>) {
+    fn begin_resize(&mut self, cx: &mut Context<Self>) {
         let title = note_window_title(&self.id.to_string());
-        if start_window_resize(&title) {
-            self.persist_native_bounds(cx);
+        let size = window_bounds(&title)
+            .map(|bounds| (bounds.width, bounds.height))
+            .unwrap_or_else(|| {
+                state_update(cx, |state, _| {
+                    state
+                        .service
+                        .lock()
+                        .expect("service")
+                        .get_note(self.id)
+                        .ok()
+                        .flatten()
+                        .map(|note| (note.window.bounds.width, note.window.bounds.height))
+                        .unwrap_or((320.0, 260.0))
+                })
+            });
+        self.resizing = Some(ResizeGesture {
+            cursor: cursor_position(&title),
+            size,
+        });
+    }
+
+    /// Drives the resize gesture from the render loop, so the pointer can
+    /// leave the small grip without stopping the resize.
+    fn advance_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gesture) = self.resizing else {
+            return;
+        };
+        if !left_button_down() {
+            self.resizing = None;
+            if let Some(bounds) = window_bounds(&note_window_title(&self.id.to_string())) {
+                self.apply_native_bounds(bounds, cx);
+            }
+            return;
         }
+        let cursor = cursor_position(&note_window_title(&self.id.to_string()));
+        let width = (gesture.size.0 + cursor.0 - gesture.cursor.0).max(240.0);
+        let height = (gesture.size.1 + cursor.1 - gesture.cursor.1).max(180.0);
+        window.resize(size(px(width), px(height)));
+        window.request_animation_frame();
     }
 
     /// Waits for the native gesture to finish, then stores the real window
@@ -1285,11 +1329,11 @@ impl NoteView {
 
 impl Render for NoteView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_resize(window, cx);
         self.drive_animation(window, cx);
         let background = self.background;
         let text_color = NotePalette::INK;
         let selected = self.selection.clone();
-        let scroll = self.scroll;
         let document = self.document.clone();
         let strokes = self.strokes.clone();
         let highlights = self.highlights.clone();
@@ -1308,6 +1352,13 @@ impl Render for NoteView {
         };
         let caret_style = self.style_at_caret();
         let folder_label = self.folder_label.clone();
+        let line_count = self.document.plain_text().lines().count().max(1) as f32;
+        let visible_height = window_bounds(&note_window_title(&self.id.to_string()))
+            .map(|bounds| (bounds.height - 132.0).max(80.0))
+            .unwrap_or(160.0);
+        let max_scroll = (line_count * caret_style.font_size * 1.6 + 40.0 - visible_height).max(0.0);
+        let scroll = self.scroll.min(max_scroll);
+        let scrollbar = max_scroll > 0.0;
 
         div()
             .size_full()
@@ -1374,15 +1425,15 @@ impl Render for NoteView {
                             .truncate()
                             .text_base()
                             .font_weight(FontWeight::BOLD)
-                            .id(SharedString::from(format!("drag-title-{}", self.id)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, _, cx| {
-                                if event.click_count >= 2 {
-                                    view.title_buffer = view.title.clone();
-                                    view.editing_title = true;
-                                    cx.notify();
-                                } else {
-                                    view.begin_native_drag(cx);
-                                }
+                            .cursor_text()
+                            .rounded(px(4.0))
+                            .px_1()
+                            .hover(|style| style.bg(rgba(0x14000000)))
+                            .id(SharedString::from(format!("edit-title-{}", self.id)))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.title_buffer = view.title.clone();
+                                view.editing_title = true;
+                                cx.notify();
                             }))
                             .child(self.title.clone())
                             .into_any_element()
@@ -1595,7 +1646,8 @@ impl Render for NoteView {
                             },
                         )
                         .absolute()
-                        .inset_0(),
+                        .inset_0()
+                        .top(px(-scroll)),
                     )
                     .child(
                         div()
@@ -1604,7 +1656,33 @@ impl Render for NoteView {
                             .w_full()
                             .p_4()
                             .child(render_document(&document, &selected, caret, &cx.weak_entity())),
-                    ),
+                    )
+                    .children(if scrollbar {
+                        let thumb = (visible_height / (visible_height + max_scroll) * 100.0).max(12.0);
+                        let offset = if max_scroll > 0.0 { scroll / max_scroll * (100.0 - thumb) } else { 0.0 };
+                        vec![
+                            div()
+                                .absolute()
+                                .right(px(2.0))
+                                .top(px(2.0))
+                                .bottom(px(2.0))
+                                .w(px(4.0))
+                                .rounded_full()
+                                .bg(rgba(0x12000000))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px((visible_height * thumb / 100.0).max(12.0)))
+                                        .rounded_full()
+                                        .bg(rgba(0x60000000))
+                                        .relative()
+                                        .top(px(visible_height * offset / 100.0)),
+                                )
+                                .into_any_element(),
+                        ]
+                    } else {
+                        Vec::new()
+                    }),
             )
             .child(
                 div()
@@ -1691,7 +1769,7 @@ impl Render for NoteView {
                     .h(px(24.0))
                     .cursor_pointer()
                     .id(SharedString::from(format!("resize-{}", self.id)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| view.begin_native_resize(cx)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| view.begin_resize(cx)))
                     .child(
                         svg()
                             .path(icons::icon_path("resize", "muted"))
@@ -1707,25 +1785,26 @@ impl Render for NoteView {
 fn header_button(
     icon: &'static str,
     id: SharedString,
-    muted: bool,
+    _muted: bool,
     cx: &mut Context<NoteView>,
     action: impl Fn(&mut NoteView, &mut Window, &mut Context<NoteView>) + 'static,
 ) -> impl IntoElement {
     div()
-        .w(px(28.0))
-        .h(px(28.0))
+        .w(px(30.0))
+        .h(px(30.0))
         .flex()
         .items_center()
         .justify_center()
         .rounded_full()
-        .hover(|style| style.bg(rgba(0x14000000)))
+        .bg(rgba(0x0A000000))
+        .hover(|style| style.bg(rgba(0x26000000)))
         .cursor_pointer()
         .child(
             svg()
-                .path(icons::icon_path(icon, if muted { "muted" } else { "dark" }))
-                .w(px(15.0))
-                .h(px(15.0))
-                .text_color(rgb(if muted { 0x8A84A0 } else { 0x25292E })),
+                .path(icons::icon_path(icon, "dark"))
+                .w(px(17.0))
+                .h(px(17.0))
+                .text_color(rgb(0x25292E)),
         )
         .id(id)
         .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
@@ -1774,11 +1853,11 @@ fn insertion_bar() -> impl IntoElement {
         .bg(rgb(0x25292E))
 }
 
-/// One hoverable text element per document run. Selection is applied by
-/// styling ranges inside a single `StyledText`, never by creating extra flex
-/// children, so selecting text cannot reflow or move the rest of the note.
-/// `global_start` is a character offset in the document; GPUI reports hover
-/// positions as UTF-8 byte offsets, so the index is converted on the way back.
+/// One hoverable text element per document run. Selection and the blinking
+/// caret are applied as styled ranges inside a single `StyledText`, never as
+/// extra flex children, so neither selection nor caret movement can reflow or
+/// move the rest of the note. `global_start` is a character offset in the
+/// document; GPUI reports hover positions as UTF-8 byte offsets.
 fn interactive_segment(
     weak: &gpui::WeakEntity<NoteView>,
     id: SharedString,
@@ -1786,12 +1865,24 @@ fn interactive_segment(
     global_start: usize,
     style: &screen_notes_domain::TextStyle,
     selected: &std::ops::Range<usize>,
+    caret: Option<(usize, bool)>,
 ) -> impl IntoElement {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     let sel_start = selected.start.saturating_sub(global_start).min(len);
     let sel_end = selected.end.saturating_sub(global_start).min(len);
     let has_selection = selected.start != selected.end && sel_end > sel_start;
+    let caret_local = if has_selection {
+        None
+    } else {
+        caret.and_then(|(offset, visible)| {
+            if visible && offset >= global_start && offset < global_start + len {
+                Some(offset - global_start)
+            } else {
+                None
+            }
+        })
+    };
     let font = gpui::Font {
         family: style.font_family.clone().into(),
         features: Default::default(),
@@ -1799,7 +1890,7 @@ fn interactive_segment(
         weight: if style.bold { FontWeight::BOLD } else { FontWeight::default() },
         style: if style.italic { FontStyle::Italic } else { FontStyle::Normal },
     };
-    let make_run = |from: usize, to: usize, is_selected: bool| -> Option<gpui::TextRun> {
+    let make_run = |from: usize, to: usize, is_selected: bool, is_caret: bool| -> Option<gpui::TextRun> {
         if from >= to {
             return None;
         }
@@ -1809,8 +1900,10 @@ fn interactive_segment(
         Some(gpui::TextRun {
             len: byte_end - byte_start,
             font: font.clone(),
-            color: rgb(style.color.to_gpu_rgb()).into(),
-            background_color: if is_selected {
+            color: if is_caret { rgb(0x25292E).into() } else { rgb(style.color.to_gpu_rgb()).into() },
+            background_color: if is_caret {
+                Some(rgb(0x8C8FA0).into())
+            } else if is_selected {
                 Some(rgb(0xC9D9F0).into())
             } else {
                 style.highlight.map(|color| rgb(color.to_gpu_rgb()).into())
@@ -1820,18 +1913,28 @@ fn interactive_segment(
         })
     };
     let mut runs = Vec::new();
+    let mut boundaries = vec![0usize, len];
     if has_selection {
-        if let Some(run) = make_run(0, sel_start, false) {
+        boundaries.push(sel_start);
+        boundaries.push(sel_end);
+    }
+    if let Some(index) = caret_local {
+        boundaries.push(index);
+        boundaries.push((index + 1).min(len));
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    for pair in boundaries.windows(2) {
+        let from = pair[0];
+        let to = pair[1];
+        if from >= to {
+            continue;
+        }
+        let is_selected = has_selection && from >= sel_start && to <= sel_end;
+        let is_caret = caret_local.map(|index| from == index && to == (index + 1).min(len)).unwrap_or(false);
+        if let Some(run) = make_run(from, to, is_selected, is_caret) {
             runs.push(run);
         }
-        if let Some(run) = make_run(sel_start, sel_end, true) {
-            runs.push(run);
-        }
-        if let Some(run) = make_run(sel_end, len, false) {
-            runs.push(run);
-        }
-    } else if let Some(run) = make_run(0, len, false) {
-        runs.push(run);
     }
     let styled = StyledText::new(text.clone()).with_runs(runs);
     let weak = weak.clone();
@@ -1884,46 +1987,25 @@ fn render_document(
         if !prefix.is_empty() {
             element = element.child(prefix.to_string());
         }
-        let caret_local = caret.and_then(|(offset, _)| {
-            if (offset >= start && offset < end) || (offset == end && run_index + 1 == run_count) {
-                Some(offset.saturating_sub(start).min(run.text.chars().count()))
+        // An end-of-document caret is shown by highlighting the last glyph,
+        // so it never needs an extra layout child.
+        let run_caret = caret.and_then(|(offset, visible)| {
+            let run_len = run.text.chars().count();
+            if visible && offset == start + run_len && run_index + 1 == run_count && run_len > 0 {
+                Some((start + run_len - 1, true))
             } else {
-                None
+                Some((offset, visible))
             }
         });
-        if let Some(local) = caret_local {
-            let chars: Vec<char> = run.text.chars().collect();
-            let before: String = chars[..local].iter().collect();
-            let after: String = chars[local..].iter().collect();
-            element = element.child(interactive_segment(
-                weak,
-                SharedString::from(format!("doc-{run_index}-before")),
-                before,
-                start,
-                &run.style,
-                selected,
-            ));
-            if caret.map(|(_, visible)| visible).unwrap_or(false) {
-                element = element.child(insertion_bar());
-            }
-            element = element.child(interactive_segment(
-                weak,
-                SharedString::from(format!("doc-{run_index}-after")),
-                after,
-                start + local,
-                &run.style,
-                selected,
-            ));
-        } else {
-            element = element.child(interactive_segment(
-                weak,
-                SharedString::from(format!("doc-{run_index}")),
-                run.text.clone(),
-                start,
-                &run.style,
-                selected,
-            ));
-        }
+        element = element.child(interactive_segment(
+            weak,
+            SharedString::from(format!("doc-{run_index}")),
+            run.text.clone(),
+            start,
+            &run.style,
+            selected,
+            run_caret,
+        ));
         elements.push(element.into_any_element());
     }
     if document.runs.is_empty() {
@@ -2156,6 +2238,22 @@ impl Render for BoardView {
                             .bg(rgb(0xFFFFFF))
                             .border_1()
                             .border_color(rgb(0xD8D7D1))
+                            .cursor_text()
+                            .id("board-search")
+                            .on_click(cx.listener(|view, _, window, _| view.focus_handle.focus(window)))
+                            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                                let key = event.keystroke.key.as_str();
+                                if key == "backspace" {
+                                    view.query.pop();
+                                } else if key == "escape" {
+                                    view.query.clear();
+                                } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                                    if let Some(ch) = event.keystroke.key_char.clone() {
+                                        view.query.push_str(&ch);
+                                    }
+                                }
+                                cx.notify();
+                            }))
                             .child(format!("Search: {}", if query.is_empty() { "all" } else { &query })),
                     ),
             )
@@ -2261,29 +2359,66 @@ fn board_note_card(note: StickyNote, cx: &mut Context<BoardView>) -> impl IntoEl
     let created = note.created_at.format("%Y-%m-%d").to_string();
     div()
         .w(px(200.0))
-        .h(px(150.0))
+        .h(px(160.0))
         .p_3()
         .flex()
         .flex_col()
         .gap_1()
         .rounded(px(10.0))
         .bg(rgb(note.appearance.background.to_gpu_rgb()))
-        .cursor_pointer()
-        .id(SharedString::from(format!("board-note-{}", id)))
-        .on_click(cx.listener(move |_, _, _, cx| {
-            state_update(cx, |state, cx| {
-                let note = {
-                    let service = state.service.lock().expect("service");
-                    service.get_note(id).ok().flatten()
-                };
-                if let Some(note) = note {
-                    state.open_note(note, cx);
-                }
-            });
-        }))
-        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-        .child(div().text_xs().child(preview))
-        .child(div().mt_auto().text_xs().text_color(rgb(0x6B6F6A)).child(created))
+        .overflow_hidden()
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(title))
+        .child(div().text_xs().line_clamp(3).child(preview))
+        .child(
+            div()
+                .mt_auto()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(div().text_xs().text_color(rgb(0x6B6F6A)).child(created))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(rgb(0x3F7D58))
+                        .text_color(rgb(0xFFFFFF))
+                        .text_xs()
+                        .cursor_pointer()
+                        .id(SharedString::from(format!("board-open-{}", id)))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            state_update(cx, |state, cx| {
+                                let note = {
+                                    let service = state.service.lock().expect("service");
+                                    service.get_note(id).ok().flatten()
+                                };
+                                if let Some(note) = note {
+                                    state.open_note(note, cx);
+                                }
+                            });
+                        }))
+                        .child("Open"),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(rgb(0xE8EAE5))
+                        .text_color(rgb(0xC52222))
+                        .text_xs()
+                        .cursor_pointer()
+                        .id(SharedString::from(format!("board-delete-{}", id)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            state_update(cx, |state, _| {
+                                let _ = state.service.lock().expect("service").delete_note(id);
+                            });
+                            view.refresh(cx);
+                        }))
+                        .child("Delete"),
+                ),
+        )
 }
 
 fn folder_chip(label: &str, id: Option<FolderId>, active: Option<FolderId>, cx: &mut Context<BoardView>) -> impl IntoElement {
