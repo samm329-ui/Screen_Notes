@@ -724,6 +724,81 @@ struct MoveGesture {
     moved: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// Drag of a scrollbar thumb. Offsets are recomputed from the pointer delta
+/// and the thumb's original offset, so a fast drag cannot drift.
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    axis: ScrollAxis,
+    start: f32,
+    start_scroll: f32,
+    /// Pixels of thumb travel available, and the scroll range that maps to it.
+    travel: f32,
+    max_scroll: f32,
+}
+
+/// The laid-out text of one flow, kept so pointer positions can be resolved to
+/// caret offsets. GPUI's own hover callback reports the glyph *under* the
+/// pointer, which is why the last word of a drag used to stay unselected.
+struct FlowLayout {
+    doc_start: usize,
+    prefix_chars: usize,
+    text: String,
+    layout: gpui::TextLayout,
+}
+
+impl FlowLayout {
+    /// Global document offset for a byte offset inside this flow's text. The
+    /// synthetic list prefix ("• ") covers no document characters.
+    fn caret_from_byte(&self, byte: usize) -> usize {
+        let byte = byte.min(self.text.len());
+        let mut end = byte;
+        while end > 0 && !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let local = self.text[..end].chars().count();
+        self.doc_start + local.saturating_sub(self.prefix_chars)
+    }
+
+    /// Nearest caret boundary to `x` for the glyph starting at `byte`. The
+    /// layout knows where the next glyph begins, so the pointer rounds to
+    /// whichever side of the glyph it is on instead of always rounding down.
+    fn nearest_caret(&self, byte: usize, x: f32) -> usize {
+        let Some(next) = self
+            .text
+            .get(byte..)
+            .and_then(|rest| rest.chars().next())
+            .map(|ch| byte + ch.len_utf8())
+        else {
+            return self.caret_from_byte(byte);
+        };
+        let start = self.layout.position_for_index(byte);
+        let end = self.layout.position_for_index(next);
+        match (start, end) {
+            (Some(start), Some(end)) if (end.y - start.y).abs() < px(0.5) && end.x > start.x => {
+                if x >= f32::from(start.x + (end.x - start.x) * 0.5) {
+                    self.caret_from_byte(next)
+                } else {
+                    self.caret_from_byte(byte)
+                }
+            }
+            (Some(start), _) => {
+                if x > f32::from(start.x) {
+                    self.caret_from_byte(next)
+                } else {
+                    self.caret_from_byte(byte)
+                }
+            }
+            _ => self.caret_from_byte(byte),
+        }
+    }
+}
+
 struct NoteView {
     id: NoteId,
     focus_handle: FocusHandle,
@@ -737,6 +812,11 @@ struct NoteView {
     color: Color,
     background: Color,
     scroll: f32,
+    /// Horizontal pan. Kept in memory only: a note reopens at the first
+    /// column, which is what you want when reading it again.
+    scroll_x: f32,
+    /// Active scrollbar drag, if any.
+    scroll_drag: Option<ScrollDrag>,
     pinned: bool,
     selection: std::ops::Range<usize>,
     undo: Vec<RichTextDocument>,
@@ -773,6 +853,9 @@ struct NoteView {
     /// When the last real window drag happened. A title click immediately
     /// following a drag must not open the editor.
     last_drag_at: Option<Instant>,
+    /// Laid-out text flows from the last painted frame, used for caret
+    /// hit-testing and for real content sizes in the scrollbars.
+    flow_layouts: Vec<FlowLayout>,
 }
 
 impl NoteView {
@@ -798,6 +881,8 @@ impl NoteView {
             color: NotePalette::INK,
             background: note.appearance.background,
             scroll: note.presentation.scroll_offset,
+            scroll_x: 0.0,
+            scroll_drag: None,
             pinned: note.behavior.pinned,
             selection: 0..0,
             undo: Vec::new(),
@@ -825,6 +910,7 @@ impl NoteView {
             resizing: None,
             moving: None,
             last_drag_at: None,
+            flow_layouts: Vec::new(),
         };
         view.start_caret_blink(cx);
         view
@@ -1208,9 +1294,58 @@ impl NoteView {
     /// (and the eraser) lands tens of pixels away from the pointer.
     fn content_point(&self, position: Point<Pixels>) -> DocPoint {
         DocPoint::new(
-            f32::from(position.x),
+            f32::from(position.x) + self.scroll_x,
             (f32::from(position.y) - 44.0 + self.scroll).max(0.0),
         )
+    }
+
+    /// Resolve a window-space pointer position to a document caret offset.
+    ///
+    /// GPUI's `InteractiveText` hover callback reports the glyph the pointer is
+    /// over (its start), not the nearest character boundary, so dragging inside
+    /// the last word never selected it. The stored layouts let us round to the
+    /// closest boundary instead, and they work even when the pointer is outside
+    /// the text hitbox (which is exactly what a drag does).
+    fn caret_at(&self, position: Point<Pixels>) -> usize {
+        let fallback = self.hover_index.min(self.document.len());
+        if self.flow_layouts.is_empty() {
+            return fallback;
+        }
+        let y = f32::from(position.y);
+        let mut best: Option<&FlowLayout> = None;
+        let mut best_distance = f32::MAX;
+        for flow in &self.flow_layouts {
+            let bounds = flow.layout.bounds();
+            let top = f32::from(bounds.origin.y);
+            let bottom = top + f32::from(bounds.size.height);
+            let distance = if y < top {
+                top - y
+            } else if y > bottom {
+                y - bottom
+            } else {
+                0.0
+            };
+            if distance < best_distance {
+                best_distance = distance;
+                best = Some(flow);
+            }
+        }
+        let Some(flow) = best else {
+            return fallback;
+        };
+        let bounds = flow.layout.bounds();
+        let left = f32::from(bounds.origin.x);
+        let right = left + f32::from(bounds.size.width);
+        let top = f32::from(bounds.origin.y);
+        let bottom = top + f32::from(bounds.size.height);
+        let clamped = point(
+            px(f32::from(position.x).clamp(left, right.max(left))),
+            px(y.clamp(top, bottom.max(top))),
+        );
+        let byte = match flow.layout.index_for_position(clamped) {
+            Ok(index) | Err(index) => index,
+        };
+        flow.nearest_caret(byte, f32::from(position.x))
     }
 
     /// Pull the latest marker/highlighter weights from settings. Changing a
@@ -1226,24 +1361,37 @@ impl NoteView {
         self.stroke_opacity = opacity;
     }
 
-    /// Scroll range and visible text height. The wrapped-line count is an
-    /// approximation (no layout access here), which is fine for a scrollbar;
-    /// it still makes long paragraphs scrollable instead of clipping them.
-    fn scroll_metrics(&self, window: &Window) -> (f32, f32) {
+    /// Scroll ranges and visible text extents on both axes.
+    ///
+    /// Vertical height comes from the document's line count (note text never
+    /// wraps) so a just-typed newline is scrollable immediately. Width uses the
+    /// measured flow layouts when available, because glyph widths are not
+    /// something we can guess accurately, with a character-count fallback for
+    /// the very first frame.
+    fn scroll_metrics(&self, window: &Window) -> (f32, f32, f32, f32) {
         let bounds = window.bounds();
         let width = f32::from(bounds.size.width).max(120.0);
         let height = f32::from(bounds.size.height).max(160.0);
-        let visible = (height - 128.0).max(60.0);
+        // Header 44 + format pill ~40 + footer 18.
+        let visible_height = (height - 102.0).max(60.0);
+        let visible_width = (width - 32.0).max(80.0);
         let font = self.style_at_caret().font_size.max(8.0);
-        let per_line = ((width - 40.0) / (font * 0.55)).max(8.0);
         let text = self.document.plain_text();
-        let mut lines = 0.0f32;
-        for paragraph in text.split('\n') {
-            let count = paragraph.chars().count() as f32;
-            lines += (count / per_line).ceil().max(1.0);
+        let lines = text.split('\n').count().max(1) as f32;
+        let mut content_height = lines * font * 1.6 + 32.0;
+        let mut content_width = 0.0f32;
+        for flow in &self.flow_layouts {
+            let size = flow.layout.bounds().size;
+            content_height = content_height.max(f32::from(size.height) + 32.0);
+            content_width = content_width.max(f32::from(size.width) + 32.0);
         }
-        let content = lines * font * 1.6 + 48.0;
-        ((content - visible).max(0.0), visible)
+        let content_width = content_width.max(visible_width);
+        (
+            (content_height - visible_height).max(0.0),
+            visible_height,
+            (content_width - visible_width).max(0.0),
+            visible_width,
+        )
     }
 
     fn insert_text(&mut self, text: &str) {
@@ -1634,11 +1782,16 @@ impl Render for NoteView {
         };
         let caret_style = self.style_at_caret();
         let folder_label = self.folder_label.clone();
-        let (max_scroll, visible_height) = self.scroll_metrics(window);
+        let (max_scroll, visible_height, max_scroll_x, visible_width) = self.scroll_metrics(window);
         let scroll = self.scroll.clamp(0.0, max_scroll);
+        let scroll_x = self.scroll_x.clamp(0.0, max_scroll_x);
         let scrollbar = max_scroll > 0.0;
+        let scrollbar_x = max_scroll_x > 0.0;
+        // Text layouts measured during the previous frame, collected here so the
+        // next pointer event can map pixels back to carets.
+        let mut flow_layouts = Vec::new();
 
-        div()
+        let root = div()
             .size_full()
             .relative()
             .flex()
@@ -1806,8 +1959,7 @@ impl Render for NoteView {
                             return;
                         }
                         if view.tool == Tool::Select {
-                            let len = view.document.len();
-                            let index = view.hover_index.min(len);
+                            let index = view.caret_at(event.position);
                             if event.click_count >= 2 {
                                 let word = view.word_range_at(index);
                                 if word.start != word.end {
@@ -1841,6 +1993,44 @@ impl Render for NoteView {
                         cx.notify();
                     }))
                     .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                        if let Some(drag) = view.scroll_drag {
+                            if event.dragging() {
+                                let position = match drag.axis {
+                                    ScrollAxis::Vertical => f32::from(event.position.y),
+                                    ScrollAxis::Horizontal => f32::from(event.position.x),
+                                };
+                                let value = if drag.travel > 0.0 {
+                                    drag.start_scroll
+                                        + (position - drag.start) / drag.travel * drag.max_scroll
+                                } else {
+                                    0.0
+                                };
+                                match drag.axis {
+                                    ScrollAxis::Vertical => {
+                                        view.scroll = value.clamp(0.0, drag.max_scroll)
+                                    }
+                                    ScrollAxis::Horizontal => {
+                                        view.scroll_x = value.clamp(0.0, drag.max_scroll)
+                                    }
+                                }
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if view.selecting && event.dragging() {
+                            // Selection is driven from the content area rather
+                            // than the text element so it keeps working while
+                            // the pointer is outside the text.
+                            let index = view.caret_at(event.position);
+                            let anchor = view.selection_anchor;
+                            let selection = anchor.min(index)..anchor.max(index);
+                            if view.selection != selection {
+                                view.selection = selection;
+                                view.sync_pending_style();
+                                cx.notify();
+                            }
+                            return;
+                        }
                         if !(view.drawing && event.dragging()) {
                             return;
                         }
@@ -1857,9 +2047,20 @@ impl Render for NoteView {
                         view.last_move = Some(Instant::now());
                         cx.notify();
                     }))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    .on_mouse_up(MouseButton::Left, cx.listener(|view, event: &MouseUpEvent, _, cx| {
+                        if view.scroll_drag.take().is_some() {
+                            cx.notify();
+                            return;
+                        }
                         if view.selecting {
+                            // Apply the release position too: the last mouse
+                            // move can be coalesced away, which used to leave
+                            // the final word out of the selection.
+                            let index = view.caret_at(event.position);
+                            let anchor = view.selection_anchor;
+                            view.selection = anchor.min(index)..anchor.max(index);
                             view.selecting = false;
+                            view.sync_pending_style();
                             cx.notify();
                         }
                         if !view.drawing { return; }
@@ -1907,12 +2108,22 @@ impl Render for NoteView {
                         cx.notify();
                     }))
                     .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, window, cx| {
-                        let delta = match event.delta {
-                            ScrollDelta::Pixels(delta) => f32::from(delta.y),
-                            ScrollDelta::Lines(point) => point.y * 24.0,
+                        let (mut delta_x, mut delta_y) = match event.delta {
+                            ScrollDelta::Pixels(delta) => {
+                                (f32::from(delta.x), f32::from(delta.y))
+                            }
+                            ScrollDelta::Lines(point) => (point.x * 24.0, point.y * 24.0),
                         };
-                        let (max_scroll, _) = view.scroll_metrics(window);
-                        view.scroll = (view.scroll - delta).clamp(0.0, max_scroll);
+                        // Shift + wheel pans sideways. Some platforms already
+                        // report the swapped delta as X, so only translate when
+                        // the event carries no horizontal component.
+                        if event.modifiers.shift && delta_x == 0.0 {
+                            delta_x = delta_y;
+                            delta_y = 0.0;
+                        }
+                        let (max_scroll, _, max_scroll_x, _) = view.scroll_metrics(window);
+                        view.scroll = (view.scroll - delta_y).clamp(0.0, max_scroll);
+                        view.scroll_x = (view.scroll_x - delta_x).clamp(0.0, max_scroll_x);
                         // Debounced: a wheel spin must not write to SQLite per tick.
                         view.schedule_persist(cx);
                         cx.notify();
@@ -1989,41 +2200,137 @@ impl Render for NoteView {
                         )
                         .absolute()
                         .inset_0()
-                        .top(px(-scroll)),
+                        .top(px(-scroll))
+                        .left(px(-scroll_x)),
                     )
                     .child(
                         div()
-                            .relative()
+                            .absolute()
                             .top(px(-scroll))
+                            .left(px(-scroll_x))
                             .w_full()
                             .p_4()
-                            .child(render_document(&document, &selected, caret, &cx.weak_entity())),
+                            .child(render_document(
+                                &document,
+                                &selected,
+                                caret,
+                                &cx.weak_entity(),
+                                &mut flow_layouts,
+                            )),
                     )
-                    .children(if scrollbar {
-                        let thumb = (visible_height / (visible_height + max_scroll) * 100.0).max(12.0);
-                        let offset = if max_scroll > 0.0 { scroll / max_scroll * (100.0 - thumb) } else { 0.0 };
-                        vec![
-                            div()
-                                .absolute()
-                                .right(px(2.0))
-                                .top(px(2.0))
-                                .bottom(px(2.0))
-                                .w(px(4.0))
-                                .rounded_full()
-                                .bg(rgba(0x12000000))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px((visible_height * thumb / 100.0).max(12.0)))
-                                        .rounded_full()
-                                        .bg(rgba(0x60000000))
-                                        .relative()
-                                        .top(px(visible_height * offset / 100.0)),
-                                )
-                                .into_any_element(),
-                        ]
-                    } else {
-                        Vec::new()
+                    .children({
+                        let mut bars: Vec<AnyElement> = Vec::new();
+                        // Track lengths use the real content-box sizes so the
+                        // thumb travel matches the pixels under the pointer.
+                        let v_track = (visible_height - 4.0).max(20.0);
+                        let h_track = (visible_width + 28.0).max(20.0);
+                        if scrollbar {
+                            let thumb = (visible_height / (visible_height + max_scroll) * v_track)
+                                .max(24.0)
+                                .min(v_track);
+                            let travel = (v_track - thumb).max(1.0);
+                            let top = if max_scroll > 0.0 {
+                                scroll / max_scroll * travel
+                            } else {
+                                0.0
+                            };
+                            let drag = ScrollDrag {
+                                axis: ScrollAxis::Vertical,
+                                start: 0.0,
+                                start_scroll: scroll,
+                                travel,
+                                max_scroll,
+                            };
+                            bars.push(
+                                div()
+                                    .absolute()
+                                    .right(px(2.0))
+                                    .top(px(2.0))
+                                    .bottom(px(2.0))
+                                    .w(px(8.0))
+                                    .rounded_full()
+                                    .bg(rgba(0x25292E18))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(0.0))
+                                            .right(px(0.0))
+                                            .top(px(top))
+                                            .h(px(thumb))
+                                            .rounded_full()
+                                            .bg(rgba(0x25292E70))
+                                            .hover(|style| style.bg(rgba(0x25292EA0)))
+                                            .cursor_pointer()
+                                            .id(SharedString::from(format!("scroll-y-{}", self.id)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                                                    view.scroll_drag = Some(ScrollDrag {
+                                                        start: f32::from(event.position.y),
+                                                        ..drag
+                                                    });
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        if scrollbar_x {
+                            let thumb = (visible_width / (visible_width + max_scroll_x) * h_track)
+                                .max(24.0)
+                                .min(h_track);
+                            let travel = (h_track - thumb).max(1.0);
+                            let left = if max_scroll_x > 0.0 {
+                                scroll_x / max_scroll_x * travel
+                            } else {
+                                0.0
+                            };
+                            let drag = ScrollDrag {
+                                axis: ScrollAxis::Horizontal,
+                                start: 0.0,
+                                start_scroll: scroll_x,
+                                travel,
+                                max_scroll: max_scroll_x,
+                            };
+                            bars.push(
+                                div()
+                                    .absolute()
+                                    .left(px(2.0))
+                                    .right(px(2.0))
+                                    .bottom(px(2.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(rgba(0x25292E18))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(0.0))
+                                            .bottom(px(0.0))
+                                            .left(px(left))
+                                            .w(px(thumb))
+                                            .rounded_full()
+                                            .bg(rgba(0x25292E70))
+                                            .hover(|style| style.bg(rgba(0x25292EA0)))
+                                            .cursor_pointer()
+                                            .id(SharedString::from(format!("scroll-x-{}", self.id)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                                                    view.scroll_drag = Some(ScrollDrag {
+                                                        start: f32::from(event.position.x),
+                                                        ..drag
+                                                    });
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        bars
                     }),
             )
             .child(
@@ -2072,6 +2379,12 @@ impl Render for NoteView {
                                     },
                                     cx,
                                 );
+                            }))
+                            .child(format_button("cursor", "tool-select", tool == Tool::Select, false, cx, |view, cx| {
+                                view.tool = Tool::Select;
+                                view.drawing = false;
+                                state_update(cx, |state, _| state.set_tool(Tool::Select));
+                                cx.notify();
                             }))
                             .child(format_button("marker", "tool-marker", tool == Tool::Marker, false, cx, |view, cx| {
                                 view.tool = Tool::Marker;
@@ -2124,7 +2437,10 @@ impl Render for NoteView {
                             .h(px(16.0))
                             .text_color(rgb(0x6E6A7A)),
                     ),
-            )
+            );
+
+        self.flow_layouts = flow_layouts;
+        root
     }
 }
 
@@ -2456,12 +2772,19 @@ fn flow_text_runs(
                 style.highlight.map(|color| rgb(color.to_gpu_rgb()).into())
             },
             underline: if style.underline {
-                Some(UnderlineStyle::default())
+                Some(UnderlineStyle {
+                    thickness: px(1.5),
+                    color: Some(rgb(style.color.to_gpu_rgb()).into()),
+                    wavy: false,
+                })
             } else {
                 None
             },
             strikethrough: if style.strikethrough {
-                Some(StrikethroughStyle::default())
+                Some(StrikethroughStyle {
+                    thickness: px(1.5),
+                    color: Some(rgb(style.color.to_gpu_rgb()).into()),
+                })
             } else {
                 None
             },
@@ -2478,6 +2801,7 @@ fn render_document(
     selected: &Range<usize>,
     caret: Option<(usize, bool)>,
     weak: &gpui::WeakEntity<NoteView>,
+    layouts: &mut Vec<FlowLayout>,
 ) -> impl IntoElement {
     let flows = build_flows(document);
     let doc_len = document.len();
@@ -2508,6 +2832,15 @@ fn render_document(
         let prefix_chars = flow.prefix_chars;
         let weak = weak.clone();
         let styled = StyledText::new(text.clone()).with_runs(flow_text_runs(flow, selected, effective_caret));
+        // Keep a clone of the layout: the `Rc` inside it is filled in when the
+        // text is measured during this frame, so pointer events next frame can
+        // use it to resolve a caret.
+        layouts.push(FlowLayout {
+            doc_start,
+            prefix_chars,
+            text: text.clone(),
+            layout: styled.layout().clone(),
+        });
         let interactive = InteractiveText::new(
             SharedString::from(format!("doc-flow-{index}")),
             styled,

@@ -89,6 +89,11 @@ const ICONS: &[(&str, &str)] = &[
         "eraser",
         "<path d=\"m7 21-4-4a2 2 0 0 1 0-2.8l9.6-9.6a2 2 0 0 1 2.8 0l4 4a2 2 0 0 1 0 2.8L13.8 20H7Z\"/><path d=\"M22 21H7\"/><path d=\"m5 11 9 9\"/>",
     ),
+    (
+        // Text-selection cursor, so drawing tools are not a one-way door.
+        "cursor",
+        "<path d=\"m4 4 6.6 15.6 2.3-6.7 6.7-2.3L4 4Z\"/>",
+    ),
 ];
 
 fn tone_color(tone: &str) -> &'static str {
