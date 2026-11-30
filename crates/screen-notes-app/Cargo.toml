@@ -6,6 +6,7 @@ description = "GPUI presentation layer for Screen Notes"
 
 [dependencies]
 anyhow = "1"
+chrono = "0.4"
 gpui = "=0.2.2"
 screen-notes-domain = { path = "../screen-notes-domain" }
 screen-notes-services = { path = "../screen-notes-services" }
