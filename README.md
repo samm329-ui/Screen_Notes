@@ -9,6 +9,8 @@ A compact, native Windows sticky-notes workspace built in Rust with GPUI. Notes 
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
 
+![Screen Notes running over a GitHub repository page: a yellow note titled About and a lilac note both float above the browser, with the compact dock on the right edge of the desktop](docs/images/overview.png)
+
 ## Why Screen Notes
 
 Most note apps take over your screen or live in a browser tab. Screen Notes is deliberately small: a dock at the edge of your desktop, independent floating cards you can drop over any application, and a board that remembers everything in order. It is a real native Windows program, built on a layered architecture that keeps note identity, persistence, and animation testable without a GUI.
@@ -16,10 +18,11 @@ Most note apps take over your screen or live in a browser tab. Screen Notes is d
 ## Features
 
 - Compact right-edge dock with New note, Blackboard, and Settings, plus smooth hover expansion and inline labels.
-- Independent floating note windows: always-on-top capable, movable, resizable, and restored across restarts.
-- Rich text editing with bold, italic, underline, and highlight, plus a blinking caret, glyph-level selection, keyboard caret movement, and clipboard support.
+- Independent floating note windows: movable, resizable, always-on-top capable, and restored to their exact position across restarts.
+- Rich text editing with bold, italic, underline, and highlight, plus a blinking caret, glyph-level selection that includes the last dragged word, keyboard caret movement, undo and redo, and clipboard support.
+- Long notes scroll in both directions: wheel scrolling plus draggable horizontal and vertical scrollbars.
 - Vector annotation tools: marker, highlighter, and eraser with strokes stored in document coordinates so they scroll with the content.
-- Deterministic Genie minimize and restore animation with interruption and reduced-motion support.
+- Minimize animation that scales the card into the Blackboard icon, with interruption and reduced-motion support.
 - Folders and a chronological Blackboard with exact restoration of canonical notes from previews.
 - Reliable autosave through SQLite with versioned migrations, debounced writes, transactional repositories, and accurate save-state reporting.
 - Layered crate design: domain, services, storage, and animation contain no desktop-only APIs, leaving room for a future mobile client.
@@ -35,7 +38,7 @@ Most note apps take over your screen or live in a browser tab. Screen Notes is d
 | Data | Local SQLite persistence, migrations, autosave, crash-safe writes |
 | Editing | Rich text ranges, vector strokes, highlights, clipboard, undo and redo |
 | Organization | Folders, chronological grouping, exact note restoration |
-| Animation | Genie minimize and restore, expand, reduced motion, interruption |
+| Animation | Scale-into-icon minimize and restore, expand, reduced motion, interruption |
 | Integration boundary | Versioned LLM and MCP request/response types behind a permission object (architecture only) |
 
 ### Out of scope
@@ -55,7 +58,7 @@ Dependencies point strictly inward: `app -> services -> domain`, `services -> st
 | `screen-notes-domain` | Canonical note models, rich-text ranges, vector annotations, geometry, lifecycle, folders, settings |
 | `screen-notes-storage` | SQLite schema, migrations, transactional repositories, debounced autosave, cache invalidation |
 | `screen-notes-services` | Note lifecycle use cases and a permission boundary for future integrations |
-| `screen-notes-animation` | Deterministic Genie and expand state machines, interpolation, interruption, reduced motion |
+| `screen-notes-animation` | Deterministic minimize, restore, and expand state machines, interpolation, interruption, reduced motion |
 | `screen-notes-platform` | Win32 window handles, always-on-top, display geometry, DPI-aware coordinate conversion |
 | `screen-notes-app` | GPUI windows and views: dock, note card, editor, drawing surface, board, settings |
 | `screen-notes` | Root binary: bootstrap, global state, shutdown, logging |
@@ -88,8 +91,8 @@ cargo run
 
 1. Launch the app. A compact dock appears at the right edge of the screen.
 2. Click New note to create a floating card over any application.
-3. Type directly in the card. Use Ctrl+B, Ctrl+I, and Ctrl+U for formatting.
-4. Select the marker or highlighter tool to draw on the card.
+3. Type directly in the card. Use Ctrl+B, Ctrl+I, and Ctrl+U for bold, italic, and underline.
+4. Select the marker or highlighter tool to draw on the card; long notes scroll with the wheel or the draggable scrollbars.
 5. Minimize a card to send it to the board, then open Blackboard to browse and restore notes.
 6. Use Settings to change dock corner and inset, colours, font size, autosave, stroke settings, and reduced motion.
 
@@ -119,7 +122,7 @@ The deterministic suite covers note identity, timestamp preservation, folder-del
 
 ## Roadmap and Known Limitations
 
-- Advanced UI paths such as always-on-top, Genie animation, and board and basket visuals are implemented and unit-tested but were not fully visually verified in automation.
+- Always-on-top, the board, and basket visuals are implemented and unit-tested, but were not fully verified in automated environments. The minimize animation and two-axis scrolling were verified by hand.
 - Windows DPI virtualization made some scripted header-button clicks unreliable during testing.
 - A contextual selection toolbar and an installer are not yet included.
 - LLM and MCP access is an architectural boundary, not an active integration.
