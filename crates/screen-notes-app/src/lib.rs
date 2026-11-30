@@ -68,6 +68,40 @@ fn quit_app(cx: &mut App) {
     cx.quit();
 }
 
+/// Printable text for a key-down event. Windows reports "immutable" keys such
+/// as space, tab and enter by name with `key_char: None`, so a text field that
+/// only reads `key_char` silently drops every space. Map those back explicitly.
+fn key_char_for(event: &KeyDownEvent) -> Option<String> {
+    match event.keystroke.key.as_str() {
+        "space" => Some(" ".to_string()),
+        "tab" => Some(" ".to_string()),
+        _ => event.keystroke.key_char.clone(),
+    }
+}
+
+/// Applies native window geometry from a queued foreground task instead of
+/// inside `render`. `SetWindowPos` sends `WM_SIZE`/`WM_MOVE` synchronously, and
+/// GPUI's Windows backend answers them by calling back into `App` to publish
+/// the new size. Called from inside `App::update` that callback fails with
+/// "RefCell already borrowed": the native window changes, but GPUI's viewport
+/// (and therefore the painted scene) keeps the old size, which is what left
+/// half of the expanded dock transparent with clipped labels. A queued task
+/// runs outside the update, so the size propagates normally.
+fn queue_window_geometry(
+    cx: &mut App,
+    title: String,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) {
+    cx.foreground_executor()
+        .spawn(async move {
+            resize_and_move_window(&title, x, y, width, height);
+        })
+        .detach();
+}
+
 /// GPUI works in logical pixels; Windows `GetSystemMetrics` returns physical
 /// pixels. Always derive window bounds from GPUI's own display list so bounds
 /// are not rejected as off-display.
@@ -118,9 +152,11 @@ fn window_options(bounds: WindowRect, title: String, popup: bool) -> WindowOptio
         is_movable: true,
         is_resizable: true,
         is_minimizable: false,
-        // Keep windows above the size where the card header and tool strip
-        // start colliding with each other.
-        window_min_size: Some(size(px(280.0), px(220.0))),
+        // NOTE: no global minimum here. It applies to every window created
+        // through this helper, including the compact 64 px dock, which Windows
+        // then silently widened to 280 px while GPUI kept laying it out at
+        // 64 px. The result was a blank white strip and a minimize animation
+        // aimed at the wrong x. Notes set their own floor in `open_note`.
         ..Default::default()
     }
 }
@@ -170,7 +206,10 @@ impl AppState {
     fn open_note(&mut self, note: StickyNote, cx: &mut App) {
         let id = note.id;
         let title = note_window_title(&id.to_string());
-        let options = window_options(note.window.bounds, title.clone(), note.behavior.pinned);
+        let mut options = window_options(note.window.bounds, title.clone(), note.behavior.pinned);
+        // Only note cards need a floor: below ~280x220 the header controls and
+        // the floating format pill start overlapping.
+        options.window_min_size = Some(size(px(280.0), px(220.0)));
         let view_note = note.clone();
         let view_settings = self.settings_copy();
         let view_folders = self.service.lock().expect("service").list_folders().unwrap_or_default();
@@ -228,7 +267,6 @@ impl AppState {
                 }
             }
         };
-        eprintln!("[diag] minimize_note id={id:?} committed={}", updated.is_some());
         if updated.is_some() {
             set_always_on_top(&note_window_title(&id.to_string()), false);
             // The defer callback owns the live window and removes it; this
@@ -460,6 +498,16 @@ impl DockView {
     fn set_position(&mut self, corner: DockCorner, offset: f32, cx: &mut Context<Self>) {
         self.corner = corner;
         self.offset = offset;
+        // The caller shrinks the native window back to the compact size. If
+        // the dock was mid-expansion the layout would keep drawing labelled
+        // buttons inside a narrow window, clipping them, until the pointer
+        // happened to hover it again. Snap the animation state to collapsed.
+        self.expand_progress = 0.0;
+        self.expand_from = 0.0;
+        self.expand_target = 0.0;
+        self.expand_start = None;
+        self.hovered = None;
+        self.collapse_task = None;
         cx.notify();
     }
 
@@ -575,11 +623,12 @@ impl DockView {
             DockCorner::BottomRight => (display.width - width - self.offset, display.height - height - self.offset),
             DockCorner::RightCenter => (display.width - width - self.offset, (display.height - height) / 2.0),
         };
-        // One atomic SetWindowPos instead of a resize followed by a move:
-        // GPUI's resize is asynchronous, so the two could land in either
-        // order and the dock visibly juddered between frames.
-        resize_and_move_window(
-            screen_notes_platform::dock_window_title(),
+        // Queued, not applied inline: resizing the native window inside
+        // `render` breaks GPUI's size bookkeeping. See
+        // `queue_window_geometry`.
+        queue_window_geometry(
+            cx,
+            screen_notes_platform::dock_window_title().to_string(),
             x,
             y,
             width,
@@ -663,6 +712,18 @@ struct ResizeGesture {
     size: (f32, f32),
 }
 
+/// A window move that is driven from the render loop. Unlike a native
+/// WM_NCLBUTTONDOWN drag it does not enter a modal loop, so the app keeps
+/// painting and a press that never moves stays a normal click (which is what
+/// lets the title editor open on click but still drag when the pointer moves).
+#[derive(Clone, Copy)]
+struct MoveGesture {
+    cursor: (f32, f32),
+    origin: (f32, f32),
+    size: (f32, f32),
+    moved: bool,
+}
+
 struct NoteView {
     id: NoteId,
     focus_handle: FocusHandle,
@@ -707,6 +768,11 @@ struct NoteView {
     folders: Vec<NoteFolder>,
     folder_label: String,
     resizing: Option<ResizeGesture>,
+    /// Active header drag, if any.
+    moving: Option<MoveGesture>,
+    /// When the last real window drag happened. A title click immediately
+    /// following a drag must not open the editor.
+    last_drag_at: Option<Instant>,
 }
 
 impl NoteView {
@@ -757,6 +823,8 @@ impl NoteView {
             folders,
             folder_label,
             resizing: None,
+            moving: None,
+            last_drag_at: None,
         };
         view.start_caret_blink(cx);
         view
@@ -920,13 +988,65 @@ impl NoteView {
         .detach();
     }
 
-    /// Hands the drag to Windows. Native capture keeps the gesture alive even
-    /// when the pointer leaves the small header element.
-    fn begin_native_drag(&mut self, cx: &mut Context<Self>) {
+    /// Starts tracking a header drag. The actual movement happens in
+    /// `advance_move`, which keeps the press a normal click until the pointer
+    /// has moved a few pixels.
+    fn begin_move(&mut self, cx: &mut Context<Self>) {
         let title = note_window_title(&self.id.to_string());
-        if start_window_drag(&title) {
-            self.persist_native_bounds(cx);
+        let Some(bounds) = window_bounds(&title) else {
+            return;
+        };
+        self.moving = Some(MoveGesture {
+            cursor: cursor_position(&title),
+            origin: (bounds.x, bounds.y),
+            size: (bounds.width, bounds.height),
+            moved: false,
+        });
+        cx.notify();
+    }
+
+    /// Moves the window toward the cursor while the primary button is held.
+    /// Recomputed from the gesture's origin every frame, so a fast drag cannot
+    /// accumulate rounding drift.
+    fn advance_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gesture) = self.moving else {
+            return;
+        };
+        let title = note_window_title(&self.id.to_string());
+        if !left_button_down() {
+            self.moving = None;
+            if gesture.moved {
+                if let Some(bounds) = window_bounds(&title) {
+                    self.apply_native_bounds(bounds, cx);
+                }
+            }
+            return;
         }
+        let cursor = cursor_position(&title);
+        let dx = cursor.0 - gesture.cursor.0;
+        let dy = cursor.1 - gesture.cursor.1;
+        if !gesture.moved && dx.abs() + dy.abs() < 3.0 {
+            // Still a press, not a drag. Keep frames coming so the gesture
+            // starts the instant the pointer moves.
+            window.request_animation_frame();
+            return;
+        }
+        if !gesture.moved {
+            self.moving = Some(MoveGesture { moved: true, ..gesture });
+            // A drag must not be mistaken for a click on the title.
+            self.last_drag_at = Some(Instant::now());
+        } else {
+            self.last_drag_at = Some(Instant::now());
+        }
+        let display = app_display(cx);
+        // Keep the card fully on screen: the header must always remain
+        // reachable, even when the pointer is pushed past an edge.
+        let max_x = (display.width - gesture.size.0).max(0.0);
+        let max_y = (display.height - gesture.size.1).max(0.0);
+        let x = (gesture.origin.0 + dx).clamp(0.0, max_x);
+        let y = (gesture.origin.1 + dy).clamp(0.0, max_y);
+        move_window(&title, x, y);
+        window.request_animation_frame();
     }
 
     fn begin_resize(&mut self, cx: &mut Context<Self>) {
@@ -976,28 +1096,6 @@ impl NoteView {
             .clamp(240.0, (display.height - 24.0).max(240.0));
         window.resize(size(px(width), px(height)));
         window.request_animation_frame();
-    }
-
-    /// Waits for the native gesture to finish, then stores the real window
-    /// geometry so a restored note lands exactly where the user left it.
-    fn persist_native_bounds(&mut self, cx: &mut Context<Self>) {
-        let id = self.id;
-        cx.spawn(async move |this, cx| {
-            for _ in 0..200 {
-                cx.background_executor().timer(Duration::from_millis(50)).await;
-                if left_button_down() {
-                    continue;
-                }
-                let bounds = window_bounds(&note_window_title(&id.to_string()));
-                let _ = this.update(cx, |view, cx| {
-                    if let Some(bounds) = bounds {
-                        view.apply_native_bounds(bounds, cx);
-                    }
-                });
-                break;
-            }
-        })
-        .detach();
     }
 
     fn apply_native_bounds(&mut self, bounds: WindowRect, cx: &mut App) {
@@ -1454,8 +1552,11 @@ impl NoteView {
         }
         let geometry = animation.current_geometry();
         let title = note_window_title(&self.id.to_string());
-        resize_and_move_window(
-            &title,
+        // Queued for the same reason as the dock: never resize the native
+        // window while GPUI is drawing the frame.
+        queue_window_geometry(
+            cx,
+            title.clone(),
             geometry.x,
             geometry.y,
             geometry.width.max(80.0),
@@ -1490,13 +1591,10 @@ impl NoteView {
             if !self.minimize_done {
                 self.minimize_done = true;
                 let id = self.id;
-                eprintln!("[diag] genie complete id={id:?} elapsed={elapsed}");
                 clear_window_region(&title);
                 window.defer(cx, move |window, cx| {
-                    eprintln!("[diag] genie defer fired id={id:?}");
                     state_update(cx, |state, cx| state.minimize_note(id, cx));
                     window.remove_window();
-                    eprintln!("[diag] defer remove_window called");
                     refresh_basket(cx);
                     refresh_dock(cx);
                 });
@@ -1512,6 +1610,7 @@ impl NoteView {
 
 impl Render for NoteView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_move(window, cx);
         self.advance_resize(window, cx);
         self.drive_animation(window, cx);
         let background = self.background;
@@ -1553,14 +1652,19 @@ impl Render for NoteView {
                     .items_center()
                     .gap_3()
                     .px_4()
+                    .id(SharedString::from(format!("note-header-{}", self.id)))
+                    // The whole header is a drag surface, not just the three
+                    // dots. Controls and the title editor stop propagation so
+                    // they keep their own behaviour.
+                    .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                        if !view.editing_title {
+                            view.begin_move(cx);
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
                             .gap_1()
-                            .id(SharedString::from(format!("drag-dots-{}", self.id)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                                view.begin_native_drag(cx);
-                            }))
                             .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(0xFF6B6B)))
                             .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(0xFFC43D)))
                             .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(0x5AC77D))),
@@ -1581,6 +1685,7 @@ impl Render for NoteView {
                             .on_click(cx.listener(|view, _, window, _| view.title_focus.focus(window)))
                             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                                 let key = event.keystroke.key.as_str();
+                                let modifiers = event.keystroke.modifiers;
                                 if key == "enter" {
                                     view.commit_title(cx);
                                     window.focus(&view.focus_handle);
@@ -1591,11 +1696,16 @@ impl Render for NoteView {
                                 } else if key == "backspace" {
                                     view.title_buffer.pop();
                                     cx.notify();
-                                } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
-                                    if let Some(ch) = event.keystroke.key_char.clone() {
-                                        view.title_buffer.push_str(&ch);
-                                        cx.notify();
-                                    }
+                                } else if key == "delete" {
+                                    // Forward-delete is a no-op with the caret
+                                    // pinned to the end, but must not insert.
+                                    cx.notify();
+                                } else if modifiers.control || modifiers.alt || modifiers.platform {
+                                    // Leave shortcuts (copy/paste/undo) alone;
+                                    // the title field is single-line.
+                                } else if let Some(ch) = key_char_for(event) {
+                                    view.title_buffer.push_str(&ch);
+                                    cx.notify();
                                 }
                             }))
                             .child(self.title_buffer.clone())
@@ -1612,6 +1722,17 @@ impl Render for NoteView {
                             .hover(|style| style.bg(rgba(0x14000000)))
                             .id(SharedString::from(format!("edit-title-{}", self.id)))
                             .on_click(cx.listener(|view, _, window, cx| {
+                                // A press that turned into a window drag also
+                                // produces a click on release. Swallow that one
+                                // so dragging the card never opens the editor.
+                                let dragged = view
+                                    .last_drag_at
+                                    .take()
+                                    .map(|at| at.elapsed() < Duration::from_millis(400))
+                                    .unwrap_or(false);
+                                if dragged {
+                                    return;
+                                }
                                 view.title_buffer = view.title.clone();
                                 view.editing_title = true;
                                 // The editor element does not exist until the
@@ -2033,6 +2154,8 @@ fn header_button(
                 .text_color(rgb(0x25292E)),
         )
         .id(id)
+        // Pressing a control must not start a header drag underneath it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
 }
 
@@ -3368,6 +3491,20 @@ mod tests {
         let flow = &flows[0];
         let runs = flow_text_runs(flow, &(1..3), Some((2, true)));
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), flow.text.len());
+    }
+
+    #[test]
+    fn title_editor_accepts_space_without_a_key_char() {
+        let event = gpui::KeyDownEvent {
+            // Windows parses space as an immutable key, so `key_char` is None.
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: "space".to_string(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        assert_eq!(crate::key_char_for(&event).as_deref(), Some(" "));
     }
 
     #[test]

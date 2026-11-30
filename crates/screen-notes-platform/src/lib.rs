@@ -68,8 +68,30 @@ pub fn set_always_on_top(_title: &str, _enabled: bool) -> bool {
     false
 }
 
+/// Physical thickness of a window's invisible resize border. GPUI treats the
+/// bounds it is given as the *client* area, but `SetWindowPos` sizes the outer
+/// window, so every manual resize/move has to add this back or the client
+/// shrinks by the border on each animation step.
+#[cfg(target_os = "windows")]
+fn window_border(handle: windows::Win32::Foundation::HWND) -> (i32, i32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(handle, &mut outer);
+        let _ = GetClientRect(handle, &mut client);
+    }
+    (
+        (outer.right - outer.left) - (client.right - client.left),
+        (outer.bottom - outer.top) - (client.bottom - client.top),
+    )
+}
+
 /// Moves a native window identified by its unique title. Used by the Genie
-/// animation to converge the card toward the basket icon.
+/// animation to converge the card toward the basket icon. `x`/`y` are logical
+/// client-area coordinates, matching GPUI's own `window.bounds()`.
 #[cfg(target_os = "windows")]
 pub fn move_window(title: &str, x: f32, y: f32) -> bool {
     use windows::core::HSTRING;
@@ -87,12 +109,13 @@ pub fn move_window(title: &str, x: f32, y: f32) -> bool {
     // GPUI geometry is logical pixels; SetWindowPos takes physical pixels.
     let dpi = unsafe { GetDpiForWindow(handle) } as f32;
     let scale = (dpi / 96.0).max(1.0);
+    let (border_w, border_h) = window_border(handle);
     unsafe {
         SetWindowPos(
             handle,
             None,
-            (x * scale).round() as i32,
-            (y * scale).round() as i32,
+            (x * scale).round() as i32 - border_w / 2,
+            (y * scale).round() as i32 - border_h / 2,
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -109,6 +132,8 @@ pub fn move_window(_title: &str, _x: f32, _y: f32) -> bool {
 /// Moves and resizes a native window in one `SetWindowPos` call. Doing both
 /// together avoids the one-frame gap you get from a separate resize + move,
 /// which is visible as a judder while the dock expands or a note animates.
+/// `width`/`height` are client-area sizes; the invisible border is added around
+/// them so the layout keeps the exact size GPUI measured.
 #[cfg(target_os = "windows")]
 pub fn resize_and_move_window(title: &str, x: f32, y: f32, width: f32, height: f32) -> bool {
     use windows::core::HSTRING;
@@ -124,14 +149,15 @@ pub fn resize_and_move_window(title: &str, x: f32, y: f32, width: f32, height: f
         return false;
     }
     let scale = (unsafe { GetDpiForWindow(handle) } as f32 / 96.0).max(1.0);
+    let (border_w, border_h) = window_border(handle);
     unsafe {
         SetWindowPos(
             handle,
             None,
-            (x * scale).round() as i32,
-            (y * scale).round() as i32,
-            (width * scale).round() as i32,
-            (height * scale).round() as i32,
+            (x * scale).round() as i32 - border_w / 2,
+            (y * scale).round() as i32 - border_h / 2,
+            (width * scale).round() as i32 + border_w,
+            (height * scale).round() as i32 + border_h,
             SWP_NOZORDER | SWP_NOACTIVATE,
         )
     }
@@ -277,8 +303,9 @@ pub fn clear_window_region(_title: &str) -> bool {
 pub fn start_window_drag(title: &str) -> bool {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN,
+        FindWindowW, SendMessageW, HTCAPTION, WM_NCLBUTTONDOWN,
     };
 
     let wide = HSTRING::from(title);
@@ -287,14 +314,20 @@ pub fn start_window_drag(title: &str) -> bool {
         return false;
     }
     unsafe {
-        PostMessageW(
-            Some(handle),
+        // GPUI still owns mouse capture from the click that started this
+        // gesture. Windows only treats WM_NCLBUTTONDOWN as the start of a
+        // window move once that capture is released. SendMessage (rather than
+        // PostMessage) also enters the modal move loop synchronously, so the
+        // window actually follows the pointer.
+        let _ = ReleaseCapture();
+        SendMessageW(
+            handle,
             WM_NCLBUTTONDOWN,
-            WPARAM(HTCAPTION as usize),
-            LPARAM(0),
-        )
+            Some(WPARAM(HTCAPTION as usize)),
+            Some(LPARAM(0)),
+        );
     }
-    .is_ok()
+    true
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -309,8 +342,9 @@ pub fn start_window_drag(_title: &str) -> bool {
 pub fn start_window_resize(title: &str) -> bool {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, HTBOTTOMRIGHT, PostMessageW, WM_NCLBUTTONDOWN,
+        FindWindowW, SendMessageW, HTBOTTOMRIGHT, WM_NCLBUTTONDOWN,
     };
 
     let wide = HSTRING::from(title);
@@ -319,14 +353,15 @@ pub fn start_window_resize(title: &str) -> bool {
         return false;
     }
     unsafe {
-        PostMessageW(
-            Some(handle),
+        let _ = ReleaseCapture();
+        SendMessageW(
+            handle,
             WM_NCLBUTTONDOWN,
-            WPARAM(HTBOTTOMRIGHT as usize),
-            LPARAM(0),
-        )
+            Some(WPARAM(HTBOTTOMRIGHT as usize)),
+            Some(LPARAM(0)),
+        );
     }
-    .is_ok()
+    true
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -347,25 +382,31 @@ pub fn left_button_down() -> bool {
     false
 }
 
-/// Current on-screen bounds of a named window, in logical pixels. Used to
-/// aim animations at the dock icon's real position while the dock expands.
+/// Current on-screen bounds of a named window, in logical pixels. These are
+/// *client-area* coordinates, matching GPUI's `window.bounds()`, so callers can
+/// feed them straight back into `move_window`/`resize_and_move_window`.
 #[cfg(target_os = "windows")]
 pub fn window_bounds(title: &str) -> Option<WindowRect> {
     use windows::core::HSTRING;
-    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetClientRect};
 
     let wide = HSTRING::from(title);
     let handle: HWND = unsafe { FindWindowW(None, &wide) }.ok()?;
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(handle, &mut rect) }.ok()?;
+    let mut client = RECT::default();
+    unsafe { GetClientRect(handle, &mut client) }.ok()?;
+    let mut origin = POINT::default();
+    if !unsafe { ClientToScreen(handle, &mut origin) }.as_bool() {
+        return None;
+    }
     let scale = (unsafe { GetDpiForWindow(handle) } as f32 / 96.0).max(1.0);
     Some(WindowRect::new(
-        rect.left as f32 / scale,
-        rect.top as f32 / scale,
-        (rect.right - rect.left) as f32 / scale,
-        (rect.bottom - rect.top) as f32 / scale,
+        origin.x as f32 / scale,
+        origin.y as f32 / scale,
+        (client.right - client.left) as f32 / scale,
+        (client.bottom - client.top) as f32 / scale,
     ))
 }
 
