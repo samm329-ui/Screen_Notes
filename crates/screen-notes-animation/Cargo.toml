@@ -1,0 +1,8 @@
+[package]
+name = "screen-notes-animation"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic Genie-style animation state machines for Screen Notes"
+
+[dependencies]
+screen-notes-domain = { path = "../screen-notes-domain" }
