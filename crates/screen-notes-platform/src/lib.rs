@@ -137,6 +137,51 @@ pub fn start_window_drag(_title: &str) -> bool {
     false
 }
 
+/// Begin a native resize from the bottom-right corner of a custom-drawn
+/// window. Windows owns pointer capture for the whole gesture, so the pointer
+/// may leave the small grip without stopping the resize.
+#[cfg(target_os = "windows")]
+pub fn start_window_resize(title: &str) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, HTBOTTOMRIGHT, PostMessageW, WM_NCLBUTTONDOWN,
+    };
+
+    let wide = HSTRING::from(title);
+    let handle: HWND = unsafe { FindWindowW(None, &wide) }.unwrap_or_default();
+    if handle.0.is_null() {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            Some(handle),
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTBOTTOMRIGHT as usize),
+            LPARAM(0),
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_window_resize(_title: &str) -> bool {
+    false
+}
+
+/// True while the primary mouse button is held. Used to detect the end of a
+/// native drag or resize gesture, which Windows handles outside GPUI.
+#[cfg(target_os = "windows")]
+pub fn left_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn left_button_down() -> bool {
+    false
+}
+
 /// Current on-screen bounds of a named window, in logical pixels. Used to
 /// aim animations at the dock icon's real position while the dock expands.
 #[cfg(target_os = "windows")]
@@ -285,5 +330,12 @@ mod tests {
         assert!(bounds.width <= 64.0);
         assert!(bounds.x + bounds.width <= display.width);
         assert!(bounds.y >= 0.0);
+    }
+
+    #[test]
+    fn native_gestures_ignore_unknown_windows() {
+        let missing = "Screen Notes · no-such-window";
+        assert!(!start_window_drag(missing));
+        assert!(!start_window_resize(missing));
     }
 }
