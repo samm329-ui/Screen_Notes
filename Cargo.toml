@@ -1,0 +1,19 @@
+[package]
+name = "screen-notes"
+version = "0.1.0"
+edition = "2021"
+description = "Screen Notes - a compact native desktop sticky-notes workspace"
+license = "MIT"
+
+[workspace]
+members = ["crates/*"]
+
+[dependencies]
+anyhow = "1"
+gpui = "=0.2.2"
+screen-notes-domain = { path = "crates/screen-notes-domain" }
+screen-notes-app = { path = "crates/screen-notes-app" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
