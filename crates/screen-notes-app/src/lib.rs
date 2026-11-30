@@ -2,6 +2,7 @@
 //!
 //! All persistence and domain work is delegated to tested crates. This layer
 //! only maps user interaction to service calls and renders domain state.
+#![recursion_limit = "256"]
 
 mod icons;
 
@@ -23,6 +24,7 @@ use screen_notes_platform::{
 use screen_notes_services::ScreenNotesService;
 use screen_notes_storage::{Database, SaveState};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -1853,54 +1855,221 @@ fn insertion_bar() -> impl IntoElement {
         .bg(rgb(0x25292E))
 }
 
-/// One hoverable text element per document run. Selection and the blinking
-/// caret are applied as styled ranges inside a single `StyledText`, never as
-/// extra flex children, so neither selection nor caret movement can reflow or
-/// move the rest of the note. `global_start` is a character offset in the
-/// document; GPUI reports hover positions as UTF-8 byte offsets.
-fn interactive_segment(
-    weak: &gpui::WeakEntity<NoteView>,
-    id: SharedString,
+/// Layout-affecting part of a run style. Bold, italic, underline and text
+/// highlight are deliberately absent: applying one of them splits a run, but
+/// must not create a new line box and push the rest of the paragraph around.
+type FlowKey = (u32, u8, u8, u32);
+
+#[derive(Clone, Debug, PartialEq)]
+struct FlowSpan {
+    /// UTF-8 byte range inside the flow text.
+    range: Range<usize>,
+    style: screen_notes_domain::TextStyle,
+}
+
+/// One continuous text element covering every run that shares layout styles.
+#[derive(Clone, Debug, PartialEq)]
+struct TextFlow {
+    key: FlowKey,
     text: String,
-    global_start: usize,
-    style: &screen_notes_domain::TextStyle,
-    selected: &std::ops::Range<usize>,
-    caret: Option<(usize, bool)>,
-) -> impl IntoElement {
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
-    let sel_start = selected.start.saturating_sub(global_start).min(len);
-    let sel_end = selected.end.saturating_sub(global_start).min(len);
-    let has_selection = selected.start != selected.end && sel_end > sel_start;
-    let caret_local = if has_selection {
-        None
-    } else {
-        caret.and_then(|(offset, visible)| {
-            if visible && offset >= global_start && offset < global_start + len {
-                Some(offset - global_start)
-            } else {
-                None
-            }
-        })
+    spans: Vec<FlowSpan>,
+    /// Global character offsets covered by this flow (prefix excluded).
+    doc_start: usize,
+    doc_end: usize,
+    prefix_chars: usize,
+    font_size: f32,
+    align: TextAlign,
+}
+
+fn effective_font_size(style: &screen_notes_domain::TextStyle) -> f32 {
+    use screen_notes_domain::HeadingLevel;
+    match style.heading {
+        Some(HeadingLevel::H1) => 22.0,
+        Some(HeadingLevel::H2) => 18.0,
+        Some(HeadingLevel::H3) => 15.0,
+        None => style.font_size,
+    }
+}
+
+fn flow_key(style: &screen_notes_domain::TextStyle) -> FlowKey {
+    use screen_notes_domain::{ListKind, TextAlignment};
+    let align = match style.alignment {
+        TextAlignment::Left => 0,
+        TextAlignment::Center => 1,
+        TextAlignment::Right => 2,
     };
-    let font = gpui::Font {
-        family: style.font_family.clone().into(),
-        features: Default::default(),
-        fallbacks: None,
-        weight: if style.bold { FontWeight::BOLD } else { FontWeight::default() },
-        style: if style.italic { FontStyle::Italic } else { FontStyle::Normal },
+    let list = match style.list {
+        None => 0,
+        Some(ListKind::Bullet) => 1,
+        Some(ListKind::Numbered) => 2,
     };
-    let make_run = |from: usize, to: usize, is_selected: bool, is_caret: bool| -> Option<gpui::TextRun> {
-        if from >= to {
-            return None;
+    (
+        effective_font_size(style).to_bits(),
+        align,
+        list,
+        style.paragraph_spacing.to_bits(),
+    )
+}
+
+fn align_of(style: &screen_notes_domain::TextStyle) -> TextAlign {
+    match style.alignment {
+        screen_notes_domain::TextAlignment::Left => TextAlign::Left,
+        screen_notes_domain::TextAlignment::Center => TextAlign::Center,
+        screen_notes_domain::TextAlignment::Right => TextAlign::Right,
+    }
+}
+
+/// Consecutive runs with equal layout styles become one flow. Only changes
+/// that genuinely alter layout (heading size, list prefix, alignment,
+/// paragraph spacing) start a new flow, so decorators can never reflow text.
+fn build_flows(document: &RichTextDocument) -> Vec<TextFlow> {
+    let mut flows: Vec<TextFlow> = Vec::new();
+    let mut cursor = 0usize;
+    for run in &document.runs {
+        let start = cursor;
+        let end = cursor + run.text.chars().count();
+        cursor = end;
+        let key = flow_key(&run.style);
+        let fresh = flows.last().map_or(true, |flow| flow.key != key);
+        if fresh {
+            flows.push(TextFlow {
+                key,
+                text: String::new(),
+                spans: Vec::new(),
+                doc_start: start,
+                doc_end: end,
+                prefix_chars: 0,
+                font_size: effective_font_size(&run.style),
+                align: align_of(&run.style),
+            });
         }
-        let byte_start: usize = chars[..from].iter().map(|character| character.len_utf8()).sum();
-        let extra: usize = chars[from..to].iter().map(|character| character.len_utf8()).sum();
-        let byte_end: usize = byte_start + extra;
-        Some(gpui::TextRun {
+        let flow = flows.last_mut().expect("flow");
+        if flow.spans.is_empty() {
+            let prefix = match run.style.list {
+                Some(screen_notes_domain::ListKind::Bullet) => "• ",
+                Some(screen_notes_domain::ListKind::Numbered) => "1. ",
+                None => "",
+            };
+            if !prefix.is_empty() {
+                let bytes = prefix.len();
+                flow.text.push_str(prefix);
+                flow.spans.push(FlowSpan {
+                    range: 0..bytes,
+                    style: run.style.clone(),
+                });
+                flow.prefix_chars = prefix.chars().count();
+            }
+        }
+        let from = flow.text.len();
+        flow.text.push_str(&run.text);
+        let to = flow.text.len();
+        flow.spans.push(FlowSpan {
+            range: from..to,
+            style: run.style.clone(),
+        });
+        flow.doc_end = end;
+    }
+    flows
+}
+
+/// Byte offset of every character boundary, plus the end of the text.
+fn flow_char_offsets(text: &str) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(text.chars().count() + 1);
+    offsets.extend(text.char_indices().map(|(byte, _)| byte));
+    offsets.push(text.len());
+    offsets
+}
+
+/// Builds GPUI text runs for one flow, splitting only at selection and caret
+/// boundaries. All styling lives inside a single `StyledText`, so hovering or
+/// formatting never adds extra flex children to the note.
+fn flow_text_runs(
+    flow: &TextFlow,
+    selected: &Range<usize>,
+    caret: Option<(usize, bool)>,
+) -> Vec<gpui::TextRun> {
+    let offsets = flow_char_offsets(&flow.text);
+    let chars = offsets.len() - 1;
+    let to_local = |global: usize| {
+        global
+            .clamp(flow.doc_start, flow.doc_end)
+            .saturating_sub(flow.doc_start)
+            .saturating_add(flow.prefix_chars)
+            .min(chars)
+    };
+    let selection = if selected.start != selected.end {
+        let start = to_local(selected.start);
+        let end = to_local(selected.end);
+        if end > start {
+            Some((start, end))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let caret_local = caret.and_then(|(offset, visible)| {
+        let index = to_local(offset);
+        if visible && index < chars {
+            Some(index)
+        } else {
+            None
+        }
+    });
+
+    let mut boundaries = vec![0usize, chars];
+    if let Some((start, end)) = selection {
+        boundaries.push(start);
+        boundaries.push(end);
+    }
+    if let Some(index) = caret_local {
+        boundaries.push(index);
+        boundaries.push((index + 1).min(chars));
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut runs = Vec::with_capacity(boundaries.len().saturating_sub(1));
+    for pair in boundaries.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        if from >= to {
+            continue;
+        }
+        let byte_start = offsets[from];
+        let byte_end = offsets[to];
+        let span = flow
+            .spans
+            .iter()
+            .find(|span| span.range.start <= byte_start && byte_start < span.range.end)
+            .or_else(|| flow.spans.last())
+            .expect("flow has at least one span");
+        let style = &span.style;
+        let is_selected = selection.map(|(a, b)| from >= a && to <= b).unwrap_or(false);
+        let is_caret = caret_local
+            .map(|index| from == index && to == (index + 1).min(chars))
+            .unwrap_or(false);
+        runs.push(gpui::TextRun {
             len: byte_end - byte_start,
-            font: font.clone(),
-            color: if is_caret { rgb(0x25292E).into() } else { rgb(style.color.to_gpu_rgb()).into() },
+            font: gpui::Font {
+                family: style.font_family.clone().into(),
+                features: Default::default(),
+                fallbacks: None,
+                weight: if style.bold {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::default()
+                },
+                style: if style.italic {
+                    FontStyle::Italic
+                } else {
+                    FontStyle::Normal
+                },
+            },
+            color: if is_caret {
+                rgb(0x25292E).into()
+            } else {
+                rgb(style.color.to_gpu_rgb()).into()
+            },
             background_color: if is_caret {
                 Some(rgb(0x8C8FA0).into())
             } else if is_selected {
@@ -1908,112 +2077,85 @@ fn interactive_segment(
             } else {
                 style.highlight.map(|color| rgb(color.to_gpu_rgb()).into())
             },
-            underline: if style.underline { Some(UnderlineStyle::default()) } else { None },
-            strikethrough: if style.strikethrough { Some(StrikethroughStyle::default()) } else { None },
-        })
-    };
-    let mut runs = Vec::new();
-    let mut boundaries = vec![0usize, len];
-    if has_selection {
-        boundaries.push(sel_start);
-        boundaries.push(sel_end);
+            underline: if style.underline {
+                Some(UnderlineStyle::default())
+            } else {
+                None
+            },
+            strikethrough: if style.strikethrough {
+                Some(StrikethroughStyle::default())
+            } else {
+                None
+            },
+        });
     }
-    if let Some(index) = caret_local {
-        boundaries.push(index);
-        boundaries.push((index + 1).min(len));
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
-    for pair in boundaries.windows(2) {
-        let from = pair[0];
-        let to = pair[1];
-        if from >= to {
-            continue;
-        }
-        let is_selected = has_selection && from >= sel_start && to <= sel_end;
-        let is_caret = caret_local.map(|index| from == index && to == (index + 1).min(len)).unwrap_or(false);
-        if let Some(run) = make_run(from, to, is_selected, is_caret) {
-            runs.push(run);
-        }
-    }
-    let styled = StyledText::new(text.clone()).with_runs(runs);
-    let weak = weak.clone();
-    InteractiveText::new(id, styled).on_hover(move |index, _, _, cx| {
-        if let Some(ix) = index {
-            let byte_index = ix.min(text.len());
-            let char_index = text[..byte_index].chars().count();
-            let _ = weak.update(cx, |view, cx| view.hover_at(global_start + char_index, cx));
-        }
-    })
+    runs
 }
 
-/// Renders the rich-text document with a blinking insertion bar and real
-/// glyph-level hit testing. Runs are split at selection and caret boundaries
-/// so only the selected characters are highlighted.
+/// Renders the rich-text document as continuous text flows with real
+/// glyph-level hit testing. Selection, caret and decorators are all styled
+/// ranges inside a flow, never extra layout children.
 fn render_document(
     document: &RichTextDocument,
-    selected: &std::ops::Range<usize>,
+    selected: &Range<usize>,
     caret: Option<(usize, bool)>,
     weak: &gpui::WeakEntity<NoteView>,
 ) -> impl IntoElement {
+    let flows = build_flows(document);
+    let doc_len = document.len();
+    // An end-of-document caret highlights the last glyph so it never needs an
+    // extra layout child.
+    let effective_caret = caret.and_then(|(offset, visible)| {
+        if !visible || offset > doc_len {
+            return None;
+        }
+        if offset == doc_len && doc_len > 0 {
+            Some((doc_len - 1, true))
+        } else {
+            Some((offset, true))
+        }
+    });
+
     let mut elements: Vec<AnyElement> = Vec::new();
-    let mut cursor = 0usize;
-    let run_count = document.runs.len();
-    for (run_index, run) in document.runs.iter().enumerate() {
-        let start = cursor;
-        let end = cursor + run.text.chars().count();
-        cursor = end;
-        let mut font_size = run.style.font_size;
-        if let Some(heading) = run.style.heading {
-            font_size = match heading {
-                screen_notes_domain::HeadingLevel::H1 => 22.0,
-                screen_notes_domain::HeadingLevel::H2 => 18.0,
-                screen_notes_domain::HeadingLevel::H3 => 15.0,
-            };
+    if flows.is_empty() {
+        if effective_caret.is_some() {
+            elements.push(div().flex().items_center().child(insertion_bar()).into_any_element());
         }
-        let prefix = match run.style.list {
-            Some(screen_notes_domain::ListKind::Bullet) => "• ",
-            Some(screen_notes_domain::ListKind::Numbered) => "1. ",
-            None => "",
-        };
-        let mut element = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .line_height(relative(1.6))
-            .text_size(px(font_size))
-            .text_color(rgb(run.style.color.to_gpu_rgb()));
-        if !prefix.is_empty() {
-            element = element.child(prefix.to_string());
-        }
-        // An end-of-document caret is shown by highlighting the last glyph,
-        // so it never needs an extra layout child.
-        let run_caret = caret.and_then(|(offset, visible)| {
-            let run_len = run.text.chars().count();
-            if visible && offset == start + run_len && run_index + 1 == run_count && run_len > 0 {
-                Some((start + run_len - 1, true))
-            } else {
-                Some((offset, visible))
+        return div().w_full().children(elements);
+    }
+
+    for (index, flow) in flows.iter().enumerate() {
+        let text = flow.text.clone();
+        let doc_start = flow.doc_start;
+        let prefix_chars = flow.prefix_chars;
+        let weak = weak.clone();
+        let styled = StyledText::new(text.clone()).with_runs(flow_text_runs(flow, selected, effective_caret));
+        let interactive = InteractiveText::new(
+            SharedString::from(format!("doc-flow-{index}")),
+            styled,
+        )
+        .on_hover(move |byte_index, _, _, cx| {
+            if let Some(ix) = byte_index {
+                let mut end = ix.min(text.len());
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let char_index = text[..end].chars().count();
+                let global = doc_start + char_index.saturating_sub(prefix_chars);
+                let _ = weak.update(cx, |view, cx| view.hover_at(global, cx));
             }
         });
-        element = element.child(interactive_segment(
-            weak,
-            SharedString::from(format!("doc-{run_index}")),
-            run.text.clone(),
-            start,
-            &run.style,
-            selected,
-            run_caret,
-        ));
-        elements.push(element.into_any_element());
-    }
-    if document.runs.is_empty() {
-        if let Some((_, visible)) = caret {
-            if visible {
-                elements.push(div().flex().items_center().child(insertion_bar()).into_any_element());
-            }
-        }
+        elements.push(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .line_height(relative(1.6))
+                .text_size(px(flow.font_size))
+                .text_align(flow.align)
+                .child(interactive)
+                .into_any_element(),
+        );
     }
     div().w_full().children(elements)
 }
@@ -2847,5 +2989,91 @@ pub fn run() -> Result<()> {
         });
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_flows, flow_text_runs};
+    use screen_notes_domain::{
+        HeadingLevel, ListKind, NotePalette, RichTextDocument, TextRun, TextStylePatch,
+    };
+
+    #[test]
+    fn decorators_keep_one_text_flow() {
+        let mut document = RichTextDocument::from_plain_text("hi this me");
+        assert_eq!(build_flows(&document).len(), 1);
+        document.apply_style(
+            3..7,
+            &TextStylePatch {
+                highlight: Some(Some(NotePalette::HIGHLIGHT)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(document.runs.len(), 3);
+        assert_eq!(
+            build_flows(&document).len(),
+            1,
+            "formatting splits runs but must not add line boxes"
+        );
+    }
+
+    #[test]
+    fn every_decorator_keeps_the_flow_count_stable() {
+        let document = RichTextDocument::from_plain_text("abc def");
+        let patches = [
+            TextStylePatch { bold: Some(true), ..Default::default() },
+            TextStylePatch { italic: Some(true), ..Default::default() },
+            TextStylePatch { underline: Some(true), ..Default::default() },
+            TextStylePatch { highlight: Some(Some(NotePalette::HIGHLIGHT)), ..Default::default() },
+        ];
+        for patch in patches {
+            let mut styled = document.clone();
+            styled.apply_style(2..4, &patch);
+            assert_eq!(build_flows(&styled).len(), build_flows(&document).len());
+        }
+    }
+
+    #[test]
+    fn list_prefix_is_emitted_once_per_flow() {
+        let mut style = screen_notes_domain::TextStyle::default();
+        style.list = Some(ListKind::Bullet);
+        let document = RichTextDocument {
+            runs: vec![
+                TextRun::new("one", style.clone()),
+                TextRun::new("two", style),
+            ],
+        };
+        let flows = build_flows(&document);
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].text, "• onetwo");
+        assert_eq!(flows[0].prefix_chars, 2);
+    }
+
+    #[test]
+    fn heading_size_starts_a_new_flow() {
+        let mut style = screen_notes_domain::TextStyle::default();
+        style.heading = Some(HeadingLevel::H1);
+        let document = RichTextDocument {
+            runs: vec![
+                TextRun::new("Title", style),
+                TextRun::new("body", screen_notes_domain::TextStyle::default()),
+            ],
+        };
+        assert_eq!(build_flows(&document).len(), 2);
+    }
+
+    #[test]
+    fn flow_runs_cover_every_byte_of_text() {
+        let mut document = RichTextDocument::from_plain_text("aé🙂b");
+        document.apply_style(
+            1..3,
+            &TextStylePatch { bold: Some(true), ..Default::default() },
+        );
+        let flows = build_flows(&document);
+        assert_eq!(flows.len(), 1);
+        let flow = &flows[0];
+        let runs = flow_text_runs(flow, &(1..3), Some((2, true)));
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), flow.text.len());
+    }
 }
 
