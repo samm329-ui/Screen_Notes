@@ -1,0 +1,2507 @@
+//! GPUI presentation layer for Screen Notes.
+//!
+//! All persistence and domain work is delegated to tested crates. This layer
+//! only maps user interaction to service calls and renders domain state.
+
+mod icons;
+
+use anyhow::Result;
+use gpui::*;
+use gpui::{InteractiveElement, Styled, StatefulInteractiveElement};
+use screen_notes_animation::{clamp_animation_to_display, GenieAnimation};
+use screen_notes_domain::{
+    ApplicationSettings, Color, DisplayInfo, DockCorner, DrawingStroke, FolderId, HighlightRegion, NoteFolder,
+    NoteId, NoteLifecycle, NotePalette, NotePresentation, Point as DocPoint, RichTextDocument,
+    StrokeTool, StickyNote, TextStyle, TextStylePatch, WindowRect,
+};
+use screen_notes_platform::{
+    cursor_position, dock_bounds_for, move_window, note_window_title, place_new_note,
+    set_always_on_top, window_bounds,
+};
+use screen_notes_services::ScreenNotesService;
+use screen_notes_storage::{Database, SaveState};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Highlighter,
+    Marker,
+    Eraser,
+}
+
+struct AppState {
+    service: Mutex<ScreenNotesService>,
+    note_windows: Mutex<HashMap<NoteId, WindowHandle<NoteView>>>,
+    dock: Mutex<Option<WindowHandle<DockView>>>,
+    basket: Mutex<Option<WindowHandle<BasketView>>>,
+    board: Mutex<Option<WindowHandle<BoardView>>>,
+    settings: Mutex<Option<WindowHandle<SettingsView>>>,
+    folder_dialog: Mutex<Option<WindowHandle<FolderNameView>>>,
+    current_tool: Mutex<Tool>,
+    save_state: Mutex<SaveState>,
+}
+
+struct AppGlobal(Entity<AppState>);
+impl Global for AppGlobal {}
+
+fn state_update<R>(cx: &mut App, f: impl FnOnce(&mut AppState, &mut App) -> R) -> R {
+    let state = cx.global::<AppGlobal>().0.clone();
+    state.update(cx, |state, cx| f(state, cx))
+}
+
+/// GPUI works in logical pixels; Windows `GetSystemMetrics` returns physical
+/// pixels. Always derive window bounds from GPUI's own display list so bounds
+/// are not rejected as off-display.
+fn app_display(cx: &App) -> DisplayInfo {
+    let displays = cx.displays();
+    if let Some(display) = displays.first() {
+        let bounds = display.bounds();
+        DisplayInfo {
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+            scale_factor: 1.0,
+        }
+    } else {
+        screen_notes_platform::primary_display()
+    }
+}
+
+/// Small target region around the Blackboard button in the dock, used as the
+/// Genie animation destination. Minimized notes live in the board, so the
+/// card must land exactly on that icon rather than on the whole dock column.
+fn board_icon_bounds(dock: WindowRect) -> WindowRect {
+    let content_height = 3.0 * 44.0 + 2.0 * 8.0 + 16.0;
+    let start_y = dock.y + (dock.height - content_height).max(0.0) / 2.0 + 8.0;
+    // Blackboard is the second button in the compact dock.
+    let center_y = start_y + 22.0 + 1.0 * 52.0;
+    WindowRect::new(
+        dock.x + dock.width / 2.0 - 14.0,
+        center_y - 14.0,
+        28.0,
+        28.0,
+    )
+}
+
+fn window_options(bounds: WindowRect, title: String, popup: bool) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(bounds.x), px(bounds.y)),
+            size: size(px(bounds.width), px(bounds.height)),
+        })),
+        titlebar: Some(TitlebarOptions {
+            // Hide the OS chrome: the card paints its own header and controls.
+            // The window title is still set so Win32 pin/move can find it.
+            title: Some(title.into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        kind: if popup { WindowKind::PopUp } else { WindowKind::Normal },
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: false,
+        ..Default::default()
+    }
+}
+
+impl AppState {
+    fn new(service: ScreenNotesService) -> Self {
+        Self {
+            service: Mutex::new(service),
+            note_windows: Mutex::new(HashMap::new()),
+            dock: Mutex::new(None),
+            basket: Mutex::new(None),
+            board: Mutex::new(None),
+            settings: Mutex::new(None),
+            folder_dialog: Mutex::new(None),
+            current_tool: Mutex::new(Tool::Select),
+            save_state: Mutex::new(SaveState::Saved),
+        }
+    }
+
+    fn create_note(&mut self, cx: &mut App) {
+        let note = {
+            let mut service = self.service.lock().expect("service lock");
+            let notes = service.list_notes().unwrap_or_default();
+            let count = notes.len();
+            let display = app_display(cx);
+            let mut note = match service.create_note(place_new_note(count, &display)) {
+                Ok(note) => note,
+                Err(error) => {
+                    eprintln!("create note failed: {error}");
+                    return;
+                }
+            };
+            // Cycle through the pastel card colours in the design reference.
+            let palette = NotePalette::all();
+            note.appearance.background = palette[count % palette.len()];
+            if let Err(error) = service.queue_change(&note) {
+                eprintln!("save note colour failed: {error}");
+            }
+            note
+        };
+        let created_id = note.id;
+        self.open_note(note, cx);
+        self.focus_note(created_id, cx);
+        self.refresh_board(cx);
+    }
+
+    fn open_note(&mut self, note: StickyNote, cx: &mut App) {
+        let id = note.id;
+        let title = note_window_title(&id.to_string());
+        let options = window_options(note.window.bounds, title.clone(), note.behavior.pinned);
+        let view_note = note.clone();
+        let view_settings = self.settings_copy();
+        match cx.open_window(options, move |_, cx| {
+            cx.new(|cx| NoteView::new(view_note, view_settings, cx))
+        }) {
+            Ok(handle) => {
+                self.note_windows.lock().expect("windows lock").insert(id, handle);
+            }
+            Err(error) => eprintln!("open note window failed: {error}"),
+        }
+        if note.behavior.pinned {
+            set_always_on_top(&title, true);
+        }
+    }
+
+    fn refresh_board(&mut self, cx: &mut App) {
+        let (notes, folders) = {
+            let service = self.service.lock().expect("service lock");
+            (
+                service.list_notes().unwrap_or_default(),
+                service.list_folders().unwrap_or_default(),
+            )
+        };
+        if let Some(handle) = self.board.lock().expect("board lock").clone() {
+            let _ = handle.update(cx, |view, _, cx| view.set_data(notes, folders, cx));
+        }
+    }
+
+    fn focus_note(&mut self, id: NoteId, cx: &mut App) {
+        if let Some(handle) = self.note_windows.lock().expect("windows lock").get(&id).cloned() {
+            let _ = handle.update(cx, |view, window, _| {
+                window.activate_window();
+                window.focus(&view.focus_handle);
+            });
+        }
+    }
+
+    fn close_note_window(&mut self, id: NoteId) {
+        self.note_windows.lock().expect("windows lock").remove(&id);
+    }
+
+    fn minimize_note(&mut self, id: NoteId, cx: &mut App) {
+        let display = app_display(cx);
+        let settings = self.settings_copy();
+        let board_icon = dock_bounds_for(&display, settings.dock_offset_px, settings.dock_corner);
+        let updated = {
+            let mut service = self.service.lock().expect("service lock");
+            match service.minimize_note(id, board_icon) {
+                Ok(note) => note,
+                Err(error) => {
+                    eprintln!("minimize failed: {error}");
+                    return;
+                }
+            }
+        };
+        eprintln!("[diag] minimize_note id={id:?} committed={}", updated.is_some());
+        if updated.is_some() {
+            set_always_on_top(&note_window_title(&id.to_string()), false);
+            // The defer callback owns the live window and removes it; this
+            // method only commits state and drops the registry handle.
+            let _ = self.note_windows.lock().expect("windows lock").remove(&id);
+            self.refresh_board(cx);
+        }
+    }
+
+    fn restore_note(&mut self, id: NoteId, cx: &mut App) {
+        let display = app_display(cx);
+        let restored = {
+            let mut service = self.service.lock().expect("service lock");
+            match service.restore_note(id, &display) {
+                Ok(note) => note,
+                Err(error) => {
+                    eprintln!("restore failed: {error}");
+                    return;
+                }
+            }
+        };
+        if let Some(note) = restored {
+            let id = note.id;
+            self.open_note(note, cx);
+            self.focus_note(id, cx);
+        }
+    }
+
+    fn toggle_pin(&mut self, id: NoteId) {
+        let mut service = self.service.lock().expect("service lock");
+        if let Ok(Some(pinned)) = service.toggle_pin(id) {
+            set_always_on_top(&note_window_title(&id.to_string()), pinned);
+        }
+    }
+
+    fn settings_copy(&self) -> ApplicationSettings {
+        self.service.lock().expect("service lock").settings().clone()
+    }
+
+    fn basket_count(&self) -> usize {
+        self.service
+            .lock()
+            .expect("service lock")
+            .basket_notes()
+            .map(|notes| notes.len())
+            .unwrap_or(0)
+    }
+
+    fn open_dock(&mut self, cx: &mut App) {
+        let settings = self.settings_copy();
+        let bounds = dock_bounds_for(&app_display(cx), settings.dock_offset_px, settings.dock_corner);
+        let options = window_options(bounds, screen_notes_platform::dock_window_title().to_string(), true);
+        let corner = settings.dock_corner;
+        let offset = settings.dock_offset_px;
+        match cx.open_window(options, move |_, cx| cx.new(|_| DockView::new(corner, offset))) {
+            Ok(handle) => *self.dock.lock().expect("dock lock") = Some(handle),
+            Err(error) => eprintln!("open dock failed: {error}"),
+        }
+    }
+
+    /// Applies the chosen dock corner immediately, without any dragging.
+    fn apply_dock_position(&mut self, cx: &mut App) {
+        let settings = self.settings_copy();
+        let bounds = dock_bounds_for(&app_display(cx), settings.dock_offset_px, settings.dock_corner);
+        if let Some(handle) = self.dock.lock().expect("dock lock").clone() {
+            let title = screen_notes_platform::dock_window_title().to_string();
+            let corner = settings.dock_corner;
+            let offset = settings.dock_offset_px;
+            let _ = handle.update(cx, |view, window, cx| {
+                view.set_position(corner, offset, cx);
+                window.resize(size(px(bounds.width), px(bounds.height)));
+            });
+            move_window(&title, bounds.x, bounds.y);
+        }
+    }
+
+    fn toggle_basket(&mut self, cx: &mut App) {
+        let existing = self.basket.lock().expect("basket lock").clone();
+        if let Some(handle) = existing {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            *self.basket.lock().expect("basket lock") = None;
+            return;
+        }
+        let display = app_display(cx);
+        let bounds = WindowRect::new(
+            display.width - 340.0,
+            display.height - 420.0,
+            300.0,
+            360.0,
+        );
+        let options = window_options(bounds, "Screen Notes Basket".to_string(), true);
+        let notes = self
+            .service
+            .lock()
+            .expect("service")
+            .basket_notes()
+            .unwrap_or_default();
+        match cx.open_window(options, move |_, cx| cx.new(|cx| BasketView::new(notes, cx))) {
+            Ok(handle) => *self.basket.lock().expect("basket lock") = Some(handle),
+            Err(error) => eprintln!("open basket failed: {error}"),
+        }
+    }
+
+    fn toggle_board(&mut self, cx: &mut App) {
+        let existing = self.board.lock().expect("board lock").clone();
+        if let Some(handle) = existing {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            *self.board.lock().expect("board lock") = None;
+            return;
+        }
+        let options = window_options(
+            WindowRect::new(160.0, 100.0, 940.0, 620.0),
+            "Screen Notes Board".to_string(),
+            false,
+        );
+        let (notes, folders) = {
+            let service = self.service.lock().expect("service");
+            (
+                service.list_notes().unwrap_or_default(),
+                service.list_folders().unwrap_or_default(),
+            )
+        };
+        match cx.open_window(options, move |_, cx| cx.new(|cx| BoardView::new(notes, folders, cx))) {
+            Ok(handle) => *self.board.lock().expect("board lock") = Some(handle),
+            Err(error) => eprintln!("open board failed: {error}"),
+        }
+    }
+
+    fn toggle_settings(&mut self, cx: &mut App) {
+        let existing = self.settings.lock().expect("settings lock").take();
+        if let Some(handle) = existing {
+            if handle.update(cx, |_, window, _| window.remove_window()).is_ok() {
+                return;
+            }
+        }
+        let options = window_options(
+            WindowRect::new(420.0, 80.0, 460.0, 700.0),
+            "Screen Notes Settings".to_string(),
+            true,
+        );
+        let settings = self.settings_copy();
+        match cx.open_window(options, move |_, cx| cx.new(|_| SettingsView::new(settings))) {
+            Ok(handle) => *self.settings.lock().expect("settings lock") = Some(handle),
+            Err(error) => eprintln!("open settings failed: {error}"),
+        }
+    }
+
+    fn open_folder_dialog(&mut self, cx: &mut App) {
+        if self.folder_dialog.lock().expect("folder dialog").is_some() {
+            return;
+        }
+        let options = window_options(
+            WindowRect::new(620.0, 300.0, 360.0, 180.0),
+            "Screen Notes New Folder".to_string(),
+            true,
+        );
+        match cx.open_window(options, |_, cx| cx.new(|cx| FolderNameView::new(cx))) {
+            Ok(handle) => *self.folder_dialog.lock().expect("folder dialog") = Some(handle),
+            Err(error) => eprintln!("open folder dialog failed: {error}"),
+        }
+    }
+
+    fn set_tool(&mut self, tool: Tool) {
+        *self.current_tool.lock().expect("tool lock") = tool;
+    }
+
+    fn tool(&self) -> Tool {
+        *self.current_tool.lock().expect("tool lock")
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// Dock
+// ---------------------------------------------------------------------------
+
+struct DockView {
+    hovered: Option<usize>,
+    corner: DockCorner,
+    offset: f32,
+    expand_progress: f32,
+    expand_from: f32,
+    expand_target: f32,
+    expand_start: Option<Instant>,
+    collapse_task: Option<Task<()>>,
+}
+
+impl DockView {
+    fn new(corner: DockCorner, offset: f32) -> Self {
+        Self {
+            hovered: None,
+            corner,
+            offset,
+            expand_progress: 0.0,
+            expand_from: 0.0,
+            expand_target: 0.0,
+            expand_start: None,
+            collapse_task: None,
+        }
+    }
+
+    fn set_position(&mut self, corner: DockCorner, offset: f32, cx: &mut Context<Self>) {
+        self.corner = corner;
+        self.offset = offset;
+        cx.notify();
+    }
+
+    fn button(
+        &mut self,
+        icon: &'static str,
+        label: &'static str,
+        index: usize,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut App) + 'static,
+    ) -> impl IntoElement {
+        let progress = self.expand_progress;
+        let mut element = div()
+            .w(px(44.0 + 88.0 * progress))
+            .h(px(44.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .rounded(px(10.0))
+            .bg(rgb(0xF1F1EE))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0xE3E7E1)))
+            .child(
+                svg()
+                    .path(icons::icon_path(icon, "dark"))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex_shrink_0()
+                    .text_color(rgb(0x3C4043)),
+            );
+        if progress > 0.01 {
+            element = element.gap_2().child(
+                div()
+                    .text_sm()
+                    .whitespace_nowrap()
+                    .opacity(progress)
+                    .text_color(rgb(0x25292E))
+                    .child(label.to_string()),
+            );
+        }
+        element
+            .id(SharedString::from(format!("dock-{}", icon)))
+            .on_click(move |_, _, cx| action(cx))
+            .on_hover(cx.listener(move |view, hovering: &bool, _, cx| {
+                if *hovering {
+                    // Entering any button cancels a pending collapse, so
+                    // moving down the dock never oscillates the width.
+                    view.collapse_task = None;
+                    let was_expanded = view.hovered.is_some();
+                    view.hovered = Some(index);
+                    if !was_expanded {
+                        view.set_expanded(true, cx);
+                    }
+                } else {
+                    view.collapse_task = None;
+                    view.collapse_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(180))
+                            .await;
+                        let _ = this.update(cx, |view: &mut DockView, cx| {
+                            // Only collapse when the pointer has really left
+                            // the dock. Resize-driven hover blips must not
+                            // toggle the expansion state.
+                            let title = screen_notes_platform::dock_window_title();
+                            let inside = window_bounds(title)
+                                .map(|b| {
+                                    let (x, y) = cursor_position(title);
+                                    x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height
+                                })
+                                .unwrap_or(false);
+                            if !inside {
+                                view.hovered = None;
+                                view.set_expanded(false, cx);
+                            }
+                        });
+                    }));
+                }
+                cx.notify();
+            }))
+    }
+
+    fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.expand_from = self.expand_progress;
+        self.expand_target = if expanded { 1.0 } else { 0.0 };
+        self.expand_start = Some(Instant::now());
+        cx.notify();
+    }
+
+    /// Eases the native dock width between compact and labelled states.
+    fn advance_expansion(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(start) = self.expand_start else {
+            return;
+        };
+        let t = (start.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.expand_progress = self.expand_from + (self.expand_target - self.expand_from) * eased;
+        let width = 64.0 + 92.0 * self.expand_progress;
+        let display = app_display(cx);
+        let height = 180.0f32.min(display.height - 48.0);
+        let (x, y) = match self.corner {
+            DockCorner::TopLeft => (self.offset, self.offset),
+            DockCorner::TopRight => (display.width - width - self.offset, self.offset),
+            DockCorner::BottomLeft => (self.offset, display.height - height - self.offset),
+            DockCorner::BottomRight => (display.width - width - self.offset, display.height - height - self.offset),
+            DockCorner::RightCenter => (display.width - width - self.offset, (display.height - height) / 2.0),
+        };
+        window.resize(size(px(width), px(height)));
+        move_window(screen_notes_platform::dock_window_title(), x, y);
+        if t < 1.0 {
+            window.request_animation_frame();
+        } else {
+            self.expand_start = None;
+        }
+    }
+}
+
+impl Render for DockView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_expansion(window, cx);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_2()
+            .relative()
+            .bg(rgb(0xF7F7F4))
+            .border_1()
+            .border_color(rgb(0xDEDFDA))
+            .child(self.button("plus", "New note", 0, cx, |cx| {
+                state_update(cx, |state, cx| state.create_note(cx));
+            }))
+            .child(self.button("grid", "Blackboard", 1, cx, |cx| {
+                state_update(cx, |state, cx| state.toggle_board(cx));
+            }))
+            .child(self.button("settings", "Settings", 2, cx, |cx| {
+                state_update(cx, |state, cx| state.toggle_settings(cx));
+            }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Note window
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DragState {
+    cursor_start: (f32, f32),
+    origin: (f32, f32),
+    current: (f32, f32),
+}
+
+#[derive(Clone, Copy)]
+struct ResizeState {
+    cursor_start: (f32, f32),
+    origin_size: (f32, f32),
+    current_size: (f32, f32),
+}
+
+struct NoteView {
+    id: NoteId,
+    focus_handle: FocusHandle,
+    title: String,
+    document: RichTextDocument,
+    strokes: Vec<DrawingStroke>,
+    highlights: Vec<HighlightRegion>,
+    current_stroke: Vec<DocPoint>,
+    drawing: bool,
+    tool: Tool,
+    color: Color,
+    background: Color,
+    scroll: f32,
+    pinned: bool,
+    saved: bool,
+    selection: std::ops::Range<usize>,
+    undo: Vec<RichTextDocument>,
+    redo: Vec<RichTextDocument>,
+    animation: Option<GenieAnimation>,
+    animation_start: Option<Instant>,
+    minimize_done: bool,
+    drag: Option<DragState>,
+    /// The insertion point blinks while the editor owns focus.
+    caret_visible: bool,
+    /// Style used for text typed when nothing is selected.
+    pending_style: TextStyle,
+    stroke_width: f32,
+    highlight_width: f32,
+    stroke_opacity: f32,
+    /// True once a held stroke has been snapped to a straight line.
+    straighten_current: bool,
+    last_move: Option<Instant>,
+    save_task: Option<Task<()>>,
+    hover_index: usize,
+    selecting: bool,
+    selection_anchor: usize,
+    resizing: Option<ResizeState>,
+}
+
+impl NoteView {
+    fn new(note: StickyNote, settings: ApplicationSettings, cx: &mut Context<Self>) -> Self {
+        let mut pending_style = TextStyle::default();
+        pending_style.font_size = settings.default_font_size;
+        let mut view = Self {
+            id: note.id,
+            focus_handle: cx.focus_handle(),
+            title: note.title.clone().unwrap_or_else(|| "Untitled note".to_string()),
+            document: note.document.clone(),
+            strokes: note.strokes.clone(),
+            highlights: note.highlights.clone(),
+            current_stroke: Vec::new(),
+            drawing: false,
+            tool: Tool::Select,
+            color: NotePalette::INK,
+            background: note.appearance.background,
+            scroll: note.presentation.scroll_offset,
+            pinned: note.behavior.pinned,
+            saved: true,
+            selection: 0..0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            animation: None,
+            animation_start: None,
+            minimize_done: false,
+            drag: None,
+            caret_visible: true,
+            pending_style,
+            stroke_width: settings.marker_width,
+            highlight_width: settings.highlighter_width,
+            stroke_opacity: settings.stroke_opacity,
+            straighten_current: false,
+            last_move: None,
+            save_task: None,
+            hover_index: 0,
+            selecting: false,
+            selection_anchor: 0,
+            resizing: None,
+        };
+        view.start_caret_blink(cx);
+        view
+    }
+
+    /// A gentle 550 ms blink, driven by a weak reference so closing a note
+    /// releases the task automatically.
+    fn start_caret_blink(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(550))
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        view.caret_visible = !view.caret_visible;
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Coalesce high-frequency edits into one database write. The UI marks
+    /// itself dirty immediately, then flips to Saved only after the write.
+    fn schedule_persist(&mut self, cx: &mut Context<Self>) {
+        self.saved = false;
+        self.save_task = None;
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(320))
+                .await;
+            let _ = this.update(cx, |view, cx| view.persist(cx));
+        }));
+    }
+
+    /// Called by the interactive text segments as the pointer crosses glyphs.
+    fn hover_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let len = self.document.len();
+        let index = index.min(len);
+        self.hover_index = index;
+        if self.selecting {
+            let (a, b) = (self.selection_anchor.min(index), self.selection_anchor.max(index));
+            self.selection = a..b;
+        }
+        cx.notify();
+    }
+
+    fn style_at_caret(&self) -> TextStyle {
+        let mut cursor = 0usize;
+        for run in &self.document.runs {
+            let end = cursor + run.text.chars().count();
+            if self.selection.start < end {
+                return run.style.clone();
+            }
+            cursor = end;
+        }
+        self.pending_style.clone()
+    }
+
+    /// Toggle a formatting flag. With a selection it changes that range; with
+    /// no selection it changes the style used for subsequently typed text.
+    fn toggle_text_style(&mut self, patch: TextStylePatch, cx: &mut Context<Self>) {
+        let current = self.style_at_caret();
+        let mut patch = patch;
+        if patch.bold.is_some() {
+            patch.bold = Some(!current.bold);
+            self.pending_style.bold = !current.bold;
+        }
+        if patch.italic.is_some() {
+            patch.italic = Some(!current.italic);
+            self.pending_style.italic = !current.italic;
+        }
+        if patch.underline.is_some() {
+            patch.underline = Some(!current.underline);
+            self.pending_style.underline = !current.underline;
+        }
+        if patch.highlight.is_some() {
+            patch.highlight = Some(if current.highlight.is_some() {
+                None
+            } else {
+                Some(NotePalette::HIGHLIGHT)
+            });
+            self.pending_style.highlight = patch.highlight.flatten();
+        }
+        if self.selection.start != self.selection.end {
+            self.document.apply_style(self.selection.clone(), &patch);
+        }
+        self.schedule_persist(cx);
+        cx.notify();
+    }
+
+    /// If the pointer is held still for one second mid-stroke, snap the
+    /// freehand path to a straight line between its endpoints. Applies to
+    /// both the marker and the highlighter.
+    fn watch_straighten(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let mut stop = false;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if !view.drawing {
+                            stop = true;
+                            return;
+                        }
+                        let held = view
+                            .last_move
+                            .map(|at| at.elapsed() >= Duration::from_millis(1000))
+                            .unwrap_or(false);
+                        if held && !view.straighten_current {
+                            view.straighten_current = true;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive || stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn begin_drag(&mut self, cx: &mut App) {
+        let title = note_window_title(&self.id.to_string());
+        let origin = state_update(cx, |state, _| {
+            state
+                .service
+                .lock()
+                .expect("service")
+                .get_note(self.id)
+                .ok()
+                .flatten()
+                .map(|note| (note.window.bounds.x, note.window.bounds.y))
+                .unwrap_or((80.0, 80.0))
+        });
+        self.drag = Some(DragState {
+            cursor_start: cursor_position(&title),
+            origin,
+            current: origin,
+        });
+    }
+
+    fn update_drag(&mut self, cx: &mut App) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let cursor = cursor_position(&note_window_title(&self.id.to_string()));
+        let x = drag.origin.0 + cursor.0 - drag.cursor_start.0;
+        let y = drag.origin.1 + cursor.1 - drag.cursor_start.1;
+        if let Some(state) = self.drag.as_mut() {
+            state.current = (x, y);
+        }
+        move_window(&note_window_title(&self.id.to_string()), x, y);
+    }
+
+    fn end_drag(&mut self, cx: &mut App) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        state_update(cx, |state, _| {
+            let mut service = state.service.lock().expect("service");
+            if let Ok(Some(mut note)) = service.get_note(self.id) {
+                note.window.bounds.x = drag.current.0;
+                note.window.bounds.y = drag.current.1;
+                note.touch();
+                let _ = service.queue_change(&note);
+            }
+        });
+    }
+
+    fn begin_resize(&mut self, cx: &mut App) {
+        let title = note_window_title(&self.id.to_string());
+        let size = state_update(cx, |state, _| {
+            state
+                .service
+                .lock()
+                .expect("service")
+                .get_note(self.id)
+                .ok()
+                .flatten()
+                .map(|note| (note.window.bounds.width, note.window.bounds.height))
+                .unwrap_or((320.0, 260.0))
+        });
+        self.resizing = Some(ResizeState {
+            cursor_start: cursor_position(&title),
+            origin_size: size,
+            current_size: size,
+        });
+    }
+
+    fn update_resize(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(state) = self.resizing else {
+            return;
+        };
+        let cursor = cursor_position(&note_window_title(&self.id.to_string()));
+        let width = (state.origin_size.0 + cursor.0 - state.cursor_start.0).max(260.0);
+        let height = (state.origin_size.1 + cursor.1 - state.cursor_start.1).max(200.0);
+        if let Some(resize) = self.resizing.as_mut() {
+            resize.current_size = (width, height);
+        }
+        window.resize(size(px(width), px(height)));
+    }
+
+    fn end_resize(&mut self, cx: &mut App) {
+        let Some(resize) = self.resizing.take() else {
+            return;
+        };
+        state_update(cx, |state, _| {
+            let mut service = state.service.lock().expect("service");
+            if let Ok(Some(mut note)) = service.get_note(self.id) {
+                note.window.bounds.width = resize.current_size.0;
+                note.window.bounds.height = resize.current_size.1;
+                note.touch();
+                let _ = service.queue_change(&note);
+            }
+        });
+    }
+
+    fn persist(&mut self, cx: &mut App) {
+        state_update(cx, |state, _| {
+            let mut service = state.service.lock().expect("service lock");
+            if let Ok(Some(mut note)) = service.get_note(self.id) {
+                note.document = self.document.clone();
+                note.strokes = self.strokes.clone();
+                note.highlights = self.highlights.clone();
+                note.presentation.scroll_offset = self.scroll;
+                note.behavior.pinned = self.pinned;
+                note.touch();
+                if service.queue_change(&note).is_ok() {
+                    *state.save_state.lock().expect("save lock") = SaveState::Saved;
+                    self.saved = true;
+                } else {
+                    *state.save_state.lock().expect("save lock") = SaveState::Failed;
+                    self.saved = false;
+                }
+            }
+        });
+    }
+
+    fn record_undo(&mut self) {
+        self.undo.push(self.document.clone());
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.saved = false;
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        let start = self.selection.start.min(self.document.len());
+        let end = self.selection.end.min(self.document.len());
+        self.record_undo();
+        if start != end {
+            self.document.remove_range(start..end);
+        }
+        let style = self.pending_style.clone();
+        self.document.insert_text(start, text, style);
+        self.selection = (start + text.chars().count())..(start + text.chars().count());
+    }
+
+    fn delete_selection(&mut self, backwards: bool) {
+        let len = self.document.len();
+        let (start, end) = if self.selection.start != self.selection.end {
+            (self.selection.start, self.selection.end)
+        } else if backwards && self.selection.start > 0 {
+            (self.selection.start - 1, self.selection.start)
+        } else if !backwards && self.selection.start < len {
+            (self.selection.start, self.selection.start + 1)
+        } else {
+            return;
+        };
+        self.record_undo();
+        self.document.remove_range(start..end);
+        self.selection = start..start;
+    }
+
+    fn move_caret(&mut self, target: usize, extend: bool) {
+        let len = self.document.len();
+        let target = target.min(len);
+        if extend {
+            let anchor = self.selection_anchor;
+            self.selection = anchor.min(target)..anchor.max(target);
+        } else {
+            self.selection_anchor = target;
+            self.selection = target..target;
+        }
+    }
+
+    fn vertical_caret(&self, direction: isize) -> usize {
+        let text = self.document.plain_text();
+        let chars: Vec<char> = text.chars().collect();
+        let caret = self.selection.start.min(chars.len());
+        let mut starts = vec![0usize];
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '\n' {
+                starts.push(i + 1);
+            }
+        }
+        let line = starts.iter().position(|s| *s > caret).unwrap_or(starts.len()) - 1;
+        let column = caret - starts[line];
+        let target_line = (line as isize + direction).clamp(0, starts.len() as isize - 1) as usize;
+        (starts[target_line] + column).min(chars.len())
+    }
+
+    fn word_boundary(&self, direction: isize) -> usize {
+        let text = self.document.plain_text();
+        let chars: Vec<char> = text.chars().collect();
+        let mut index = self.selection.start.min(chars.len());
+        if direction < 0 {
+            while index > 0 && chars[index - 1].is_whitespace() {
+                index -= 1;
+            }
+            while index > 0 && !chars[index - 1].is_whitespace() {
+                index -= 1;
+            }
+        } else {
+            while index < chars.len() && !chars[index].is_whitespace() {
+                index += 1;
+            }
+            while index < chars.len() && chars[index].is_whitespace() {
+                index += 1;
+            }
+        }
+        index
+    }
+
+    fn line_edge(&self, end: bool) -> usize {
+        let text = self.document.plain_text();
+        let chars: Vec<char> = text.chars().collect();
+        let caret = self.selection.start.min(chars.len());
+        let start = chars[..caret].iter().rposition(|c| *c == '\n').map(|i| i + 1).unwrap_or(0);
+        if end {
+            chars[start..].iter().position(|c| *c == '\n').map(|i| start + i).unwrap_or(chars.len())
+        } else {
+            start
+        }
+    }
+
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+
+        if modifiers.control && key == "a" {
+            self.selection_anchor = 0;
+            self.selection = 0..self.document.len();
+            cx.notify();
+            return;
+        }
+        if modifiers.control && key == "c" {
+            let selected = self.selected_text();
+            if !selected.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            }
+            return;
+        }
+        if modifiers.control && key.eq_ignore_ascii_case("v") {
+            let text = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .or_else(screen_notes_platform::read_clipboard_text);
+            if let Some(text) = text {
+                self.insert_text(&text);
+                self.schedule_persist(cx);
+                cx.notify();
+            }
+            return;
+        }
+        if modifiers.control && key == "z" {
+            if modifiers.shift {
+                if let Some(doc) = self.redo.pop() {
+                    self.undo.push(self.document.clone());
+                    self.document = doc;
+                    self.schedule_persist(cx);
+                }
+            } else if let Some(doc) = self.undo.pop() {
+                self.redo.push(self.document.clone());
+                self.document = doc;
+                self.schedule_persist(cx);
+            }
+            cx.notify();
+            return;
+        }
+        if modifiers.control && key == "h" {
+            self.toggle_text_style(
+                TextStylePatch {
+                    highlight: Some(Some(NotePalette::HIGHLIGHT)),
+                    ..Default::default()
+                },
+                cx,
+            );
+            return;
+        }
+        if modifiers.control && matches!(key, "b" | "i" | "u") {
+            let patch = match key {
+                "b" => TextStylePatch { bold: Some(true), ..Default::default() },
+                "i" => TextStylePatch { italic: Some(true), ..Default::default() },
+                _ => TextStylePatch { underline: Some(true), ..Default::default() },
+            };
+            self.toggle_text_style(patch, cx);
+            return;
+        }
+        match key {
+            "backspace" => self.delete_selection(true),
+            "delete" => self.delete_selection(false),
+            "left" => {
+                if modifiers.control {
+                    let target = self.word_boundary(-1);
+                    self.move_caret(target, modifiers.shift);
+                } else {
+                    let caret = if modifiers.shift { self.selection.end } else { self.selection.start };
+                    self.move_caret(caret.saturating_sub(1), modifiers.shift);
+                }
+            }
+            "right" => {
+                if modifiers.control {
+                    let target = self.word_boundary(1);
+                    self.move_caret(target, modifiers.shift);
+                } else {
+                    let caret = if modifiers.shift { self.selection.end } else { self.selection.start };
+                    self.move_caret(caret + 1, modifiers.shift);
+                }
+            }
+            "up" => {
+                let target = self.vertical_caret(-1);
+                self.move_caret(target, modifiers.shift);
+            }
+            "down" => {
+                let target = self.vertical_caret(1);
+                self.move_caret(target, modifiers.shift);
+            }
+            "home" => {
+                let target = self.line_edge(false);
+                self.move_caret(target, modifiers.shift);
+            }
+            "end" => {
+                let target = self.line_edge(true);
+                self.move_caret(target, modifiers.shift);
+            }
+            "enter" => self.insert_text("\n"),
+            "tab" => self.insert_text("    "),
+            "space" => self.insert_text(" "),
+            _ => {
+                if let Some(character) = event.keystroke.key_char.clone() {
+                    if !modifiers.control && !modifiers.alt {
+                        self.insert_text(&character);
+                    }
+                }
+            }
+        }
+        if key == "escape" {
+            window.focus(&self.focus_handle);
+        }
+        self.schedule_persist(cx);
+        cx.notify();
+    }
+
+    fn selected_text(&self) -> String {
+        let text = self.document.plain_text();
+        let chars: Vec<char> = text.chars().collect();
+        let start = self.selection.start.min(chars.len());
+        let end = self.selection.end.min(chars.len());
+        chars[start..end.max(start)].iter().collect()
+    }
+
+    fn selection_highlighted(&self) -> bool {
+        let mut cursor = 0usize;
+        for run in &self.document.runs {
+            let end = cursor + run.text.chars().count();
+            if cursor < self.selection.end && end > self.selection.start {
+                return run.style.highlight.is_some();
+            }
+            cursor = end;
+        }
+        false
+    }
+
+    /// Starts the Genie state machine. Frames are advanced from `render`,
+    /// where the live native window geometry can also be updated.
+    fn start_minimize(&mut self, cx: &mut Context<Self>) {
+        if self.animation.is_some() {
+            return;
+        }
+        let from = state_update(cx, |state, _| {
+            state.service.lock().expect("service lock").get_note(self.id)
+                .ok().flatten().map(|note| note.window.bounds)
+                .unwrap_or(WindowRect::new(100.0, 100.0, 320.0, 260.0))
+        });
+        let display = app_display(cx);
+        let settings = state_update(cx, |state, _| state.settings_copy());
+        let dock = window_bounds(screen_notes_platform::dock_window_title())
+            .unwrap_or_else(|| dock_bounds_for(&display, settings.dock_offset_px, settings.dock_corner));
+        let board_icon = board_icon_bounds(dock);
+        let mut animation = GenieAnimation::new(
+            self.id,
+            screen_notes_animation::AnimationKind::Minimize,
+            from,
+            from,
+            board_icon,
+            settings.reduced_motion,
+        );
+        animation.start();
+        clamp_animation_to_display(&mut animation, &display);
+        self.animation = Some(animation);
+        self.animation_start = Some(std::time::Instant::now());
+        self.minimize_done = false;
+        cx.notify();
+    }
+
+    /// Advances the animation by wall-clock time, resizes and moves the real
+    /// native window, and commits the minimized state only on completion.
+    fn drive_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
+        let Some(animation) = self.animation.as_mut() else {
+            return 0.0;
+        };
+        let elapsed = self
+            .animation_start
+            .map(|start| start.elapsed().as_millis().min(u128::from(u64::MAX)) as u32)
+            .unwrap_or(0);
+        animation.elapsed_ms = elapsed.min(animation.duration_ms);
+        let geometry = animation.current_geometry();
+        window.resize(size(px(geometry.width.max(80.0)), px(geometry.height.max(60.0))));
+        move_window(
+            &note_window_title(&self.id.to_string()),
+            geometry.x,
+            geometry.y,
+        );
+
+        // Hold the exact target geometry for a few frames so the card visibly
+        // settles inside the board icon before the window is removed.
+        if animation.is_finished() || elapsed >= animation.duration_ms + 60 {
+            if !self.minimize_done {
+                self.minimize_done = true;
+                let id = self.id;
+                eprintln!("[diag] genie complete id={id:?} elapsed={elapsed}");
+                window.defer(cx, move |window, cx| {
+                    eprintln!("[diag] genie defer fired id={id:?}");
+                    state_update(cx, |state, cx| state.minimize_note(id, cx));
+                    window.remove_window();
+                    eprintln!("[diag] defer remove_window called");
+                    refresh_basket(cx);
+                    refresh_dock(cx);
+                });
+            }
+            self.animation = None;
+            self.animation_start = None;
+            return 0.0;
+        }
+        window.request_animation_frame();
+        animation.deformation()
+    }
+}
+
+impl Render for NoteView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drive_animation(window, cx);
+        let background = self.background;
+        let text_color = NotePalette::INK;
+        let selected = self.selection.clone();
+        let scroll = self.scroll;
+        let document = self.document.clone();
+        let strokes = self.strokes.clone();
+        let highlights = self.highlights.clone();
+        let current = self.current_stroke.clone();
+        let tool = self.tool;
+        let color = self.color;
+        let stroke_width = self.stroke_width;
+        let highlight_width = self.highlight_width;
+        let stroke_opacity = self.stroke_opacity;
+        let straighten_current = self.straighten_current;
+        let focused = self.focus_handle.is_focused(window);
+        let caret = if focused && self.selection.start == self.selection.end {
+            Some((self.selection.start, self.caret_visible))
+        } else {
+            None
+        };
+        let caret_style = self.style_at_caret();
+
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(rgb(background.to_gpu_rgb()))
+            .text_color(rgb(text_color.to_gpu_rgb()))
+            .child(
+                div()
+                    .h(px(44.0))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .id(SharedString::from(format!("drag-dots-{}", self.id)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                                view.begin_drag(cx);
+                            }))
+                            .on_mouse_move(cx.listener(|view, _, _, cx| {
+                                view.update_drag(cx);
+                            }))
+                            .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                                view.end_drag(cx);
+                            }))
+                            .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(0xFF6B6B)))
+                            .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(0xFFC43D)))
+                            .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(0x5AC77D))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .id(SharedString::from(format!("drag-title-{}", self.id)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                                view.begin_drag(cx);
+                            }))
+                            .on_mouse_move(cx.listener(|view, _, _, cx| {
+                                view.update_drag(cx);
+                            }))
+                            .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                                view.end_drag(cx);
+                            }))
+                            .child(self.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(header_button(
+                                "pin",
+                                SharedString::from(format!("pin-{}", self.id)),
+                                !self.pinned,
+                                cx,
+                                |view, _, cx| {
+                                    view.pinned = !view.pinned;
+                                    state_update(cx, |state, _| state.toggle_pin(view.id));
+                                    view.persist(cx);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(header_button(
+                                "expand",
+                                SharedString::from(format!("expand-{}", self.id)),
+                                false,
+                                cx,
+                                |view, _, cx| {
+                                    state_update(cx, |state, cx| {
+                                        if let Ok(Some(mut note)) =
+                                            state.service.lock().expect("service").get_note(view.id)
+                                        {
+                                            if note.presentation.mode == NotePresentation::Normal {
+                                                note.presentation.normal_bounds = note.window.bounds;
+                                                note.presentation.mode = NotePresentation::Expanded;
+                                                note.window.bounds = note.presentation.expanded_bounds;
+                                            } else {
+                                                note.presentation.mode = NotePresentation::Normal;
+                                                note.window.bounds = note.presentation.normal_bounds;
+                                            }
+                                            let bounds = note.window.bounds;
+                                            note.touch();
+                                            let _ = state.service.lock().expect("service").queue_change(&note);
+                                            if let Some(handle) = state
+                                                .note_windows
+                                                .lock()
+                                                .expect("windows")
+                                                .get(&view.id)
+                                                .cloned()
+                                            {
+                                                let _ = handle.update(cx, |_, window, _| {
+                                                    window.resize(size(px(bounds.width), px(bounds.height)))
+                                                });
+                                            }
+                                        }
+                                    });
+                                    cx.notify();
+                                },
+                            ))
+                            .child(header_button(
+                                "minus",
+                                SharedString::from(format!("basket-{}", self.id)),
+                                false,
+                                cx,
+                                |view, _, cx| view.start_minimize(cx),
+                            ))
+                            .child(header_button(
+                                "close",
+                                SharedString::from(format!("close-{}", self.id)),
+                                false,
+                                cx,
+                                |view, window, cx| {
+                                    view.persist(cx);
+                                    state_update(cx, |state, _| state.close_note_window(view.id));
+                                    window.remove_window();
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("note-content")
+                    .flex_1()
+                    .relative()
+                    .overflow_hidden()
+                    .track_focus(&self.focus_handle)
+                    .on_click(cx.listener(|view, _, window, _| view.focus_handle.focus(window)))
+                    .on_key_down(cx.listener(|view, event, window, cx| view.handle_key(event, window, cx)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                        view.focus_handle.focus(window);
+                        if view.tool == Tool::Select {
+                            let len = view.document.len();
+                            let index = view.hover_index.min(len);
+                            if event.modifiers.shift {
+                                view.selection = view.selection_anchor.min(index)..view.selection_anchor.max(index);
+                            } else {
+                                view.selection_anchor = index;
+                                view.selection = index..index;
+                            }
+                            view.selecting = true;
+                            cx.notify();
+                            return;
+                        }
+                        view.drawing = true;
+                        view.straighten_current = false;
+                        view.last_move = Some(Instant::now());
+                        view.current_stroke = vec![DocPoint::new(f32::from(event.position.x), f32::from(event.position.y))];
+                        view.watch_straighten(cx);
+                        cx.notify();
+                    }))
+                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                        if view.drawing && event.dragging() {
+                            view.current_stroke.push(DocPoint::new(f32::from(event.position.x), f32::from(event.position.y)));
+                            view.last_move = Some(Instant::now());
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                        if view.selecting {
+                            view.selecting = false;
+                            cx.notify();
+                        }
+                        if !view.drawing { return; }
+                        view.drawing = false;
+                        if view.current_stroke.len() >= 2 {
+                            match view.tool {
+                                Tool::Marker | Tool::Highlighter => {
+                                    let marker = view.tool == Tool::Marker;
+                                    let stroke_tool = if marker {
+                                        StrokeTool::Marker
+                                    } else {
+                                        StrokeTool::Highlighter
+                                    };
+                                    let mut stroke = DrawingStroke::new(
+                                        stroke_tool,
+                                        view.color,
+                                        if marker { view.stroke_width } else { view.highlight_width },
+                                        if marker { view.stroke_opacity } else { view.stroke_opacity.min(0.45) },
+                                        view.strokes.len() as u32,
+                                    );
+                                    let points = if view.straighten_current {
+                                        vec![view.current_stroke[0], *view.current_stroke.last().unwrap()]
+                                    } else {
+                                        view.current_stroke.clone()
+                                    };
+                                    for point in points {
+                                        stroke.push(point);
+                                    }
+                                    view.strokes.push(stroke);
+                                }
+                                Tool::Eraser => {
+                                    let mut remaining: Vec<DrawingStroke> = Vec::new();
+                                    for stroke in &view.strokes {
+                                        if let Some(segments) = stroke.erase(*view.current_stroke.last().unwrap(), 8.0) {
+                                            remaining.extend(segments);
+                                        } else {
+                                            remaining.push(stroke.clone());
+                                        }
+                                    }
+                                    view.strokes = remaining;
+                                }
+                                Tool::Select => {}
+                            }
+                            view.schedule_persist(cx);
+                        }
+                        view.current_stroke.clear();
+                        cx.notify();
+                    }))
+                    .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, _, cx| {
+                        let delta = match event.delta {
+                            ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                            ScrollDelta::Lines(point) => point.y * 24.0,
+                        };
+                        view.scroll = (view.scroll - delta).max(0.0);
+                        view.persist(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        canvas(
+                            move |_, _, _| (
+                                strokes.clone(),
+                                highlights.clone(),
+                                current.clone(),
+                                tool,
+                                color,
+                                stroke_width,
+                                highlight_width,
+                                stroke_opacity,
+                                straighten_current,
+                            ),
+                            move |_bounds,
+                                  (strokes, highlights, current, tool, color, stroke_width, highlight_width, stroke_opacity, straighten_current),
+                                  paint_window,
+                                  _| {
+                                for region in &highlights {
+                                    let alpha = (region.opacity * 255.0) as u32;
+                                    let hex = (alpha << 24)
+                                        | ((region.color.r as u32) << 16)
+                                        | ((region.color.g as u32) << 8)
+                                        | (region.color.b as u32);
+                                    let mut builder = PathBuilder::fill();
+                                    builder.move_to(point(px(region.rect.x), px(region.rect.y)));
+                                    builder.line_to(point(px(region.rect.x + region.rect.width), px(region.rect.y)));
+                                    builder.line_to(point(px(region.rect.x + region.rect.width), px(region.rect.y + region.rect.height)));
+                                    builder.line_to(point(px(region.rect.x), px(region.rect.y + region.rect.height)));
+                                    builder.close();
+                                    if let Ok(path) = builder.build() {
+                                        paint_window.paint_path(path, rgba(hex));
+                                    }
+                                }
+                                let mut all = strokes.clone();
+                                if current.len() >= 2 {
+                                    let marker = tool != Tool::Highlighter;
+                                    let mut stroke = DrawingStroke::new(
+                                        if marker { StrokeTool::Marker } else { StrokeTool::Highlighter },
+                                        color,
+                                        if marker { stroke_width } else { highlight_width },
+                                        if marker { stroke_opacity } else { stroke_opacity.min(0.45) },
+                                        999,
+                                    );
+                                    let preview = if straighten_current {
+                                        vec![current[0], *current.last().unwrap()]
+                                    } else {
+                                        current.clone()
+                                    };
+                                    for point in preview { stroke.push(point); }
+                                    all.push(stroke);
+                                }
+                                for stroke in &all {
+                                    if stroke.points.len() < 2 { continue; }
+                                    let alpha = (stroke.opacity * 255.0) as u32;
+                                    let hex = (alpha << 24)
+                                        | ((stroke.color.r as u32) << 16)
+                                        | ((stroke.color.g as u32) << 8)
+                                        | (stroke.color.b as u32);
+                                    let mut builder = PathBuilder::stroke(px(stroke.width));
+                                    let first = &stroke.points[0];
+                                    builder.move_to(point(px(first.x), px(first.y)));
+                                    for doc_point in stroke.points.iter().skip(1) {
+                                        builder.line_to(point(px(doc_point.x), px(doc_point.y)));
+                                    }
+                                    if let Ok(path) = builder.build() {
+                                        paint_window.paint_path(path, rgba(hex));
+                                    }
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .top(px(-scroll))
+                            .w_full()
+                            .p_4()
+                            .child(render_document(&document, &selected, caret, &cx.weak_entity())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .pb_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .bg(rgb(0x24242E))
+                            .child(format_button("bold", "fmt-bold", caret_style.bold, false, cx, |view, cx| {
+                                view.toggle_text_style(
+                                    TextStylePatch { bold: Some(true), ..Default::default() },
+                                    cx,
+                                );
+                            }))
+                            .child(format_button("italic", "fmt-italic", caret_style.italic, false, cx, |view, cx| {
+                                view.toggle_text_style(
+                                    TextStylePatch { italic: Some(true), ..Default::default() },
+                                    cx,
+                                );
+                            }))
+                            .child(format_button("underline", "fmt-underline", caret_style.underline, false, cx, |view, cx| {
+                                view.toggle_text_style(
+                                    TextStylePatch { underline: Some(true), ..Default::default() },
+                                    cx,
+                                );
+                            }))
+                            .child(format_button("text-highlight", "fmt-highlight", caret_style.highlight.is_some(), true, cx, |view, cx| {
+                                view.toggle_text_style(
+                                    TextStylePatch {
+                                        highlight: Some(Some(NotePalette::HIGHLIGHT)),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(format_button("marker", "tool-marker", tool == Tool::Marker, false, cx, |view, cx| {
+                                view.tool = Tool::Marker;
+                                state_update(cx, |state, _| state.set_tool(Tool::Marker));
+                                cx.notify();
+                            }))
+                            .child(format_button("highlighter", "tool-highlighter", tool == Tool::Highlighter, false, cx, |view, cx| {
+                                view.tool = Tool::Highlighter;
+                                state_update(cx, |state, _| state.set_tool(Tool::Highlighter));
+                                cx.notify();
+                            }))
+                            .child(format_button("eraser", "tool-eraser", tool == Tool::Eraser, false, cx, |view, cx| {
+                                view.tool = Tool::Eraser;
+                                state_update(cx, |state, _| state.set_tool(Tool::Eraser));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px_4()
+                    .text_xs()
+                    .text_color(rgb(0x6E6A7A))
+                    .child(if self.saved { "Saved" } else { "Saving" }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(1.0))
+                    .right(px(1.0))
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .cursor_pointer()
+                    .id(SharedString::from(format!("resize-{}", self.id)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| view.begin_resize(cx)))
+                    .on_mouse_move(cx.listener(|view, _, window, cx| view.update_resize(window, cx)))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| view.end_resize(cx)))
+                    .child(
+                        svg()
+                            .path(icons::icon_path("resize", "muted"))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .text_color(rgb(0x6E6A7A)),
+                    ),
+            )
+    }
+}
+
+/// Minimal icon control in the card header (pin / expand / basket / close).
+fn header_button(
+    icon: &'static str,
+    id: SharedString,
+    muted: bool,
+    cx: &mut Context<NoteView>,
+    action: impl Fn(&mut NoteView, &mut Window, &mut Context<NoteView>) + 'static,
+) -> impl IntoElement {
+    div()
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .hover(|style| style.bg(rgba(0x14000000)))
+        .cursor_pointer()
+        .child(
+            svg()
+                .path(icons::icon_path(icon, if muted { "muted" } else { "dark" }))
+                .w(px(15.0))
+                .h(px(15.0))
+                .text_color(rgb(if muted { 0x8A84A0 } else { 0x25292E })),
+        )
+        .id(id)
+        .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
+}
+
+/// Compact control inside the dark floating format pill.
+fn format_button(
+    icon: &'static str,
+    id: &'static str,
+    active: bool,
+    accent: bool,
+    cx: &mut Context<NoteView>,
+    action: impl Fn(&mut NoteView, &mut Context<NoteView>) + 'static,
+) -> impl IntoElement {
+    div()
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(if active { rgba(0x45FFFFFF) } else { rgba(0x00000000) })
+        .hover(|style| style.bg(rgba(0x2AFFFFFF)))
+        .cursor_pointer()
+        .child(
+            svg()
+                .path(icons::icon_path(
+                    icon,
+                    if accent { "accent" } else { "light" },
+                ))
+                .w(px(15.0))
+                .h(px(15.0))
+                .text_color(rgb(if accent { 0xFFC947 } else { 0xFFFFFF })),
+        )
+        .id(id)
+        .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
+}
+
+fn insertion_bar() -> impl IntoElement {
+    div()
+        .w(px(2.0))
+        .h(px(17.0))
+        .mx(px(1.0))
+        .rounded(px(1.0))
+        .flex_shrink_0()
+        .bg(rgb(0x25292E))
+}
+
+/// One hoverable text segment. `global_start` is its character offset in the
+/// whole document, so `InteractiveText`'s glyph index can be mapped to a
+/// canonical caret position even when formatting splits the line.
+fn interactive_segment(
+    weak: &gpui::WeakEntity<NoteView>,
+    id: SharedString,
+    text: String,
+    global_start: usize,
+    style: &screen_notes_domain::TextStyle,
+    selected: bool,
+) -> impl IntoElement {
+    let font = gpui::Font {
+        family: style.font_family.clone().into(),
+        features: Default::default(),
+        fallbacks: None,
+        weight: if style.bold { FontWeight::BOLD } else { FontWeight::default() },
+        style: if style.italic { FontStyle::Italic } else { FontStyle::Normal },
+    };
+    let run = gpui::TextRun {
+        len: text.len(),
+        font,
+        color: rgb(style.color.to_gpu_rgb()).into(),
+        background_color: if selected {
+            Some(rgb(0xC9D9F0).into())
+        } else {
+            style.highlight.map(|c| rgb(c.to_gpu_rgb()).into())
+        },
+        underline: if style.underline { Some(UnderlineStyle::default()) } else { None },
+        strikethrough: if style.strikethrough { Some(StrikethroughStyle::default()) } else { None },
+    };
+    let styled = StyledText::new(text).with_runs(vec![run]);
+    let weak = weak.clone();
+    InteractiveText::new(id, styled).on_hover(move |index, _, _, cx| {
+        if let Some(ix) = index {
+            let _ = weak.update(cx, |view, cx| view.hover_at(global_start + ix, cx));
+        }
+    })
+}
+
+/// Renders the rich-text document with a blinking insertion bar and real
+/// glyph-level hit testing for mouse selection.
+fn render_document(
+    document: &RichTextDocument,
+    selected: &std::ops::Range<usize>,
+    caret: Option<(usize, bool)>,
+    weak: &gpui::WeakEntity<NoteView>,
+) -> impl IntoElement {
+    let mut elements: Vec<AnyElement> = Vec::new();
+    let mut cursor = 0usize;
+    let mut caret_placed = false;
+    let run_count = document.runs.len();
+    for (run_index, run) in document.runs.iter().enumerate() {
+        let start = cursor;
+        let end = cursor + run.text.chars().count();
+        cursor = end;
+        let is_selected = selected.start < end && selected.end > start;
+        let mut font_size = run.style.font_size;
+        if let Some(heading) = run.style.heading {
+            font_size = match heading {
+                screen_notes_domain::HeadingLevel::H1 => 22.0,
+                screen_notes_domain::HeadingLevel::H2 => 18.0,
+                screen_notes_domain::HeadingLevel::H3 => 15.0,
+            };
+        }
+        let prefix = match run.style.list {
+            Some(screen_notes_domain::ListKind::Bullet) => "• ",
+            Some(screen_notes_domain::ListKind::Numbered) => "1. ",
+            None => "",
+        };
+        let mut element = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .line_height(relative(1.6))
+            .text_size(px(font_size))
+            .text_color(rgb(run.style.color.to_gpu_rgb()));
+        if !prefix.is_empty() {
+            element = element.child(prefix.to_string());
+        }
+        let belongs_to_this_run = caret
+            .map(|(offset, _)| {
+                (offset >= start && offset < end) || (offset == end && run_index + 1 == run_count)
+            })
+            .unwrap_or(false);
+        if belongs_to_this_run {
+            caret_placed = true;
+            let (offset, visible) = caret.expect("caret");
+            let local = offset.saturating_sub(start).min(run.text.chars().count());
+            let chars: Vec<char> = run.text.chars().collect();
+            let before: String = chars[..local].iter().collect();
+            let after: String = chars[local..].iter().collect();
+            element = element.child(interactive_segment(
+                weak,
+                SharedString::from(format!("doc-{run_index}-before")),
+                before,
+                start,
+                &run.style,
+                is_selected,
+            ));
+            if visible {
+                element = element.child(insertion_bar());
+            }
+            element = element.child(interactive_segment(
+                weak,
+                SharedString::from(format!("doc-{run_index}-after")),
+                after,
+                start + local,
+                &run.style,
+                is_selected,
+            ));
+        } else {
+            element = element.child(interactive_segment(
+                weak,
+                SharedString::from(format!("doc-{run_index}")),
+                run.text.clone(),
+                start,
+                &run.style,
+                is_selected,
+            ));
+        }
+        elements.push(element.into_any_element());
+    }
+    if !caret_placed {
+        if let Some((_, visible)) = caret {
+            if visible {
+                elements.push(div().flex().items_center().child(insertion_bar()).into_any_element());
+            }
+        }
+    }
+    div().w_full().children(elements)
+}
+
+// ---------------------------------------------------------------------------
+// Basket
+// ---------------------------------------------------------------------------
+
+struct BasketView {
+    notes: Vec<StickyNote>,
+    focus_handle: FocusHandle,
+}
+
+impl BasketView {
+    fn new(notes: Vec<StickyNote>, cx: &mut Context<Self>) -> Self {
+        Self { notes, focus_handle: cx.focus_handle() }
+    }
+
+    fn set_notes(&mut self, notes: Vec<StickyNote>, cx: &mut Context<Self>) {
+        self.notes = notes;
+        cx.notify();
+    }
+}
+
+impl Render for BasketView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let notes = self.notes.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .bg(rgb(0xFAFAF7))
+            .track_focus(&self.focus_handle)
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Basket"))
+            .children(if notes.is_empty() {
+                vec![div().text_xs().text_color(rgb(0x80868B)).child("No minimized notes").into_any_element()]
+            } else {
+                Vec::new()
+            })
+            .children(notes.into_iter().map(|note| {
+                let id = note.id;
+                let title = note.title.clone().unwrap_or_else(|| "Untitled note".into());
+                let preview = note.document.plain_text();
+                let folder = note.organization.folder;
+                div()
+                    .p_2()
+                    .rounded(px(8.0))
+                    .bg(rgb(note.appearance.background.to_gpu_rgb()))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(div().text_xs().child(preview.chars().take(48).collect::<String>()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(0x5F6368)).child(format!("{:?}", folder)))
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .child("Restore")
+                                    .id(SharedString::from(format!("restore-{}", id)))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        state_update(cx, |state, cx| state.restore_note(id, cx));
+                                        refresh_basket(cx);
+                                        refresh_dock(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(rgb(0xC52222))
+                                    .child("Delete")
+                                    .id(SharedString::from(format!("delete-{}", id)))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        state_update(cx, |state, _| {
+                                            let _ = state.service.lock().expect("service").delete_note(id);
+                                        });
+                                        refresh_basket(cx);
+                                        refresh_dock(cx);
+                                    })),
+                            ),
+                    )
+            }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Board
+// ---------------------------------------------------------------------------
+
+struct BoardView {
+    notes: Vec<StickyNote>,
+    folders: Vec<NoteFolder>,
+    query: String,
+    active_folder: Option<FolderId>,
+    focus_handle: FocusHandle,
+}
+
+impl BoardView {
+    fn new(notes: Vec<StickyNote>, folders: Vec<NoteFolder>, cx: &mut Context<Self>) -> Self {
+        Self { notes, folders, query: String::new(), active_folder: None, focus_handle: cx.focus_handle() }
+    }
+
+    fn set_data(&mut self, notes: Vec<StickyNote>, folders: Vec<NoteFolder>, cx: &mut Context<Self>) {
+        self.notes = notes;
+        self.folders = folders;
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let (notes, folders) = board_data(cx);
+        self.set_data(notes, folders, cx);
+    }
+}
+
+fn board_data(cx: &mut App) -> (Vec<StickyNote>, Vec<NoteFolder>) {
+    state_update(cx, |state, _| {
+        let service = state.service.lock().expect("service");
+        (service.list_notes().unwrap_or_default(), service.list_folders().unwrap_or_default())
+    })
+}
+
+fn basket_data(cx: &mut App) -> Vec<StickyNote> {
+    state_update(cx, |state, _| {
+        state.service.lock().expect("service").basket_notes().unwrap_or_default()
+    })
+}
+
+fn refresh_basket(cx: &mut App) {
+    let notes = basket_data(cx);
+    let handle = state_update(cx, |state, _| state.basket.lock().expect("basket").clone());
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |view, _, cx| view.set_notes(notes, cx));
+    }
+}
+
+fn refresh_dock(_cx: &mut App) {
+    // The dock no longer carries a basket badge; minimized notes are visible
+    // on the blackboard, so no dock state needs refreshing after a minimize.
+}
+
+impl Render for BoardView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.query.clone();
+        let folders = self.folders.clone();
+        let active = self.active_folder;
+        let notes: Vec<StickyNote> = self
+            .notes
+            .iter()
+            .filter(|note| active.is_none() || note.organization.folder == active)
+            .filter(|note| {
+                query.is_empty()
+                    || note.document.plain_text().to_lowercase().contains(&query.to_lowercase())
+                    || note.title.as_deref().unwrap_or("").to_lowercase().contains(&query.to_lowercase())
+            })
+            .cloned()
+            .collect();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xF6F5F1))
+            .track_focus(&self.focus_handle)
+            .child(
+                div()
+                    .h(px(52.0))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(rgb(0xE2E1DC))
+                    .child(div().text_base().font_weight(FontWeight::MEDIUM).child("Board"))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(rgb(0xFFFFFF))
+                            .border_1()
+                            .border_color(rgb(0xD8D7D1))
+                            .child(format!("Search: {}", if query.is_empty() { "all" } else { &query })),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(40.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .child(folder_chip("All", None, active, cx))
+                    .children(folders.into_iter().map(|folder| folder_chip(&folder.name, Some(folder.id), active, cx)))
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(rgb(0xE8EAE5))
+                            .cursor_pointer()
+                            .text_xs()
+                            .child("+ Folder")
+                            .id("add-folder")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                state_update(cx, |state, cx| state.open_folder_dialog(cx));
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .p_4()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .children(notes.into_iter().map(|note| {
+                        let id = note.id;
+                        let title = note.title.clone().unwrap_or_else(|| "Untitled".into());
+                        let preview: String = note.document.plain_text().chars().take(90).collect();
+                        let created = note.created_at.format("%Y-%m-%d").to_string();
+                        div()
+                            .w(px(200.0))
+                            .h(px(150.0))
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .rounded(px(10.0))
+                            .bg(rgb(note.appearance.background.to_gpu_rgb()))
+                            .cursor_pointer()
+                            .id(SharedString::from(format!("board-note-{}", id)))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                state_update(cx, |state, cx| {
+                                    let note = state
+                                        .service
+                                        .lock()
+                                        .expect("service")
+                                        .get_note(id)
+                                        .ok()
+                                        .flatten();
+                                    if let Some(note) = note {
+                                        state.open_note(note, cx);
+                                    }
+                                });
+                            }))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(div().text_xs().child(preview))
+                            .child(div().mt_auto().text_xs().text_color(rgb(0x6B6F6A)).child(created))
+                    })),
+            )
+    }
+}
+
+fn folder_chip(label: &str, id: Option<FolderId>, active: Option<FolderId>, cx: &mut Context<BoardView>) -> impl IntoElement {
+    let selected = id == active;
+    div()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(if selected { rgb(0x3F7D58) } else { rgb(0xE8EAE5) })
+        .text_color(if selected { rgb(0xFFFFFF) } else { rgb(0x3C4043) })
+        .text_xs()
+        .cursor_pointer()
+        .child(label.to_string())
+        .id(SharedString::from(format!("chip-{}", label)))
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.active_folder = id;
+            view.refresh(cx);
+        }))
+}
+
+// ---------------------------------------------------------------------------
+// Folder naming
+// ---------------------------------------------------------------------------
+
+struct FolderNameView {
+    name: String,
+    focus_handle: FocusHandle,
+}
+
+impl FolderNameView {
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            name: String::new(),
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.trim().to_string();
+        if !name.is_empty() {
+            state_update(cx, |state, app| {
+                let _ = state.service.lock().expect("service").create_folder(&name);
+                state.refresh_board(app);
+            });
+        }
+        self.close(window, cx);
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        state_update(cx, |state, _| {
+            *state.folder_dialog.lock().expect("folder dialog") = None;
+        });
+        window.remove_window();
+    }
+}
+
+impl Render for FolderNameView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .bg(rgb(0xFAFAF7))
+            .track_focus(&self.focus_handle)
+            .child(div().text_base().font_weight(FontWeight::MEDIUM).child("New folder"))
+            .child(
+                div()
+                    .h(px(36.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(0xD8D7D1))
+                    .id("folder-name-field")
+                    .on_click(cx.listener(|view, _, window, _| view.focus_handle.focus(window)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(if self.name.is_empty() { "Folder name".to_string() } else { self.name.clone() })
+                            .text_color(if self.name.is_empty() { rgb(0x9A9A9F) } else { rgb(0x25292E) }),
+                    )
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                        let key = event.keystroke.key.as_str();
+                        if key == "backspace" {
+                            view.name.pop();
+                        } else if key == "enter" {
+                            view.create(window, cx);
+                            return;
+                        } else if key == "escape" {
+                            view.close(window, cx);
+                            return;
+                        } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                            if let Some(ch) = event.keystroke.key_char.clone() {
+                                view.name.push_str(&ch);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(rgb(0xE8EAE5))
+                            .text_xs()
+                            .cursor_pointer()
+                            .child("Cancel")
+                            .id("folder-cancel")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(rgb(0x8977F5))
+                            .text_color(rgb(0xFFFFFF))
+                            .text_xs()
+                            .cursor_pointer()
+                            .child("Create")
+                            .id("folder-create")
+                            .on_click(cx.listener(|view, _, window, cx| view.create(window, cx))),
+                    ),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+struct SettingsView {
+    settings: ApplicationSettings,
+}
+
+impl SettingsView {
+    fn new(settings: ApplicationSettings) -> Self {
+        Self { settings }
+    }
+
+    fn commit(&mut self, cx: &mut Context<Self>, dock_changed: bool) {
+        let settings = self.settings.clone();
+        state_update(cx, |state, cx| {
+            let _ = state.service.lock().expect("service").update_settings(settings);
+            if dock_changed {
+                state.apply_dock_position(cx);
+            }
+        });
+        cx.notify();
+    }
+}
+
+fn settings_chip(
+    label: &'static str,
+    id: &'static str,
+    active: bool,
+    cx: &mut Context<SettingsView>,
+    action: impl Fn(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+) -> impl IntoElement {
+    div()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(if active { rgb(0x8977F5) } else { rgb(0xE8EAE5) })
+        .text_color(if active { rgb(0xFFFFFF) } else { rgb(0x3C4043) })
+        .text_xs()
+        .cursor_pointer()
+        .child(label)
+        .id(id)
+        .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = &self.settings;
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p_4()
+            .gap_2()
+            .bg(rgb(0xFAFAF7))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_base().font_weight(FontWeight::MEDIUM).child("Settings"))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(rgb(0xE8EAE5))
+                            .text_xs()
+                            .cursor_pointer()
+                            .child("Close")
+                            .id("settings-close")
+                            .on_click(cx.listener(|_, _, window, _| {
+                                window.remove_window();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(0xFFFFFF))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Dock position"))
+                    .child(div().text_xs().text_color(rgb(0x70756F)).child("Choose a corner; the dock is never dragged."))
+                    .child(
+                        div().flex().flex_wrap().gap_1()
+                            .child(settings_chip("Top left", "corner-tl", s.dock_corner == DockCorner::TopLeft, cx, |view, cx| {
+                                view.settings.dock_corner = DockCorner::TopLeft; view.commit(cx, true);
+                            }))
+                            .child(settings_chip("Top right", "corner-tr", s.dock_corner == DockCorner::TopRight, cx, |view, cx| {
+                                view.settings.dock_corner = DockCorner::TopRight; view.commit(cx, true);
+                            }))
+                            .child(settings_chip("Bottom left", "corner-bl", s.dock_corner == DockCorner::BottomLeft, cx, |view, cx| {
+                                view.settings.dock_corner = DockCorner::BottomLeft; view.commit(cx, true);
+                            }))
+                            .child(settings_chip("Bottom right", "corner-br", s.dock_corner == DockCorner::BottomRight, cx, |view, cx| {
+                                view.settings.dock_corner = DockCorner::BottomRight; view.commit(cx, true);
+                            }))
+                            .child(settings_chip("Right middle", "corner-rm", s.dock_corner == DockCorner::RightCenter, cx, |view, cx| {
+                                view.settings.dock_corner = DockCorner::RightCenter; view.commit(cx, true);
+                            })),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x70756F)).child("Inset"))
+                    .child(
+                        div().flex().gap_1()
+                            .child(settings_chip("4 px", "inset-4", s.dock_offset_px <= 4.0, cx, |view, cx| {
+                                view.settings.dock_offset_px = 4.0; view.commit(cx, true);
+                            }))
+                            .child(settings_chip("12 px", "inset-12", s.dock_offset_px > 4.0 && s.dock_offset_px < 20.0, cx, |view, cx| {
+                                view.settings.dock_offset_px = 12.0; view.commit(cx, true);
+                            }))
+                            .child(settings_chip("24 px", "inset-24", s.dock_offset_px >= 20.0, cx, |view, cx| {
+                                view.settings.dock_offset_px = 24.0; view.commit(cx, true);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(0xFFFFFF))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Defaults"))
+                    .child(div().text_xs().text_color(rgb(0x70756F)).child("New note colour"))
+                    .child(
+                        div().flex().gap_1()
+                            .child(settings_chip("Butter", "color-butter", s.default_note_color == NotePalette::BUTTER, cx, |view, cx| {
+                                view.settings.default_note_color = NotePalette::BUTTER; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Lilac", "color-lilac", s.default_note_color == NotePalette::LILAC, cx, |view, cx| {
+                                view.settings.default_note_color = NotePalette::LILAC; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Mint", "color-mint", s.default_note_color == NotePalette::MINT, cx, |view, cx| {
+                                view.settings.default_note_color = NotePalette::MINT; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Sky", "color-sky", s.default_note_color == NotePalette::SKY, cx, |view, cx| {
+                                view.settings.default_note_color = NotePalette::SKY; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Rose", "color-rose", s.default_note_color == NotePalette::ROSE, cx, |view, cx| {
+                                view.settings.default_note_color = NotePalette::ROSE; view.commit(cx, false);
+                            })),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x70756F)).child("Font size"))
+                    .child(
+                        div().flex().gap_1()
+                            .child(settings_chip("12", "font-12", s.default_font_size <= 12.0, cx, |view, cx| {
+                                view.settings.default_font_size = 12.0; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("13", "font-13", s.default_font_size > 12.0 && s.default_font_size < 15.0, cx, |view, cx| {
+                                view.settings.default_font_size = 13.0; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("15", "font-15", s.default_font_size >= 15.0 && s.default_font_size < 17.0, cx, |view, cx| {
+                                view.settings.default_font_size = 15.0; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("17", "font-17", s.default_font_size >= 17.0, cx, |view, cx| {
+                                view.settings.default_font_size = 17.0; view.commit(cx, false);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(0xFFFFFF))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Behaviour"))
+                    .child(div().text_xs().text_color(rgb(0x70756F)).child("Autosave delay"))
+                    .child(
+                        div().flex().gap_1()
+                            .child(settings_chip("200 ms", "save-200", s.autosave_debounce_ms <= 200, cx, |view, cx| {
+                                view.settings.autosave_debounce_ms = 200; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("600 ms", "save-600", s.autosave_debounce_ms > 200 && s.autosave_debounce_ms < 1000, cx, |view, cx| {
+                                view.settings.autosave_debounce_ms = 600; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("1.2 s", "save-1200", s.autosave_debounce_ms >= 1000, cx, |view, cx| {
+                                view.settings.autosave_debounce_ms = 1200; view.commit(cx, false);
+                            })),
+                    )
+                    .child(
+                        div().flex().flex_wrap().gap_1()
+                            .child(settings_chip("Reduced motion", "reduced-motion", s.reduced_motion, cx, |view, cx| {
+                                view.settings.reduced_motion = !view.settings.reduced_motion; view.commit(cx, false);
+                            }))
+                    )
+                    .child(div().text_xs().text_color(rgb(0x70756F)).child("Marker width"))
+                    .child(
+                        div().flex().gap_1()
+                            .child(settings_chip("Fine", "marker-fine", s.marker_width <= 3.0, cx, |view, cx| {
+                                view.settings.marker_width = 2.0; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Medium", "marker-med", s.marker_width > 3.0 && s.marker_width < 7.0, cx, |view, cx| {
+                                view.settings.marker_width = 5.0; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Broad", "marker-broad", s.marker_width >= 7.0, cx, |view, cx| {
+                                view.settings.marker_width = 9.0; view.commit(cx, false);
+                            })),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x70756F)).child("Highlighter width"))
+                    .child(
+                        div().flex().gap_1()
+                            .child(settings_chip("Narrow", "high-narrow", s.highlighter_width <= 11.0, cx, |view, cx| {
+                                view.settings.highlighter_width = 8.0; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Medium", "high-med", s.highlighter_width > 11.0 && s.highlighter_width < 20.0, cx, |view, cx| {
+                                view.settings.highlighter_width = 14.0; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Wide", "high-wide", s.highlighter_width >= 20.0, cx, |view, cx| {
+                                view.settings.highlighter_width = 24.0; view.commit(cx, false);
+                            })),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x70756F)).child("Stroke opacity"))
+                    .child(
+                        div().flex().gap_1()
+                            .child(settings_chip("Faint", "opacity-faint", s.stroke_opacity <= 0.35, cx, |view, cx| {
+                                view.settings.stroke_opacity = 0.25; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Normal", "opacity-normal", s.stroke_opacity > 0.35 && s.stroke_opacity < 0.7, cx, |view, cx| {
+                                view.settings.stroke_opacity = 0.6; view.commit(cx, false);
+                            }))
+                            .child(settings_chip("Solid", "opacity-solid", s.stroke_opacity >= 0.7, cx, |view, cx| {
+                                view.settings.stroke_opacity = 0.85; view.commit(cx, false);
+                            })),
+                    ),
+            )
+            .child(div().text_xs().text_color(rgb(0x70756F)).child("Minimized notes are kept on the blackboard · autosave writes to local SQLite"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+
+fn database_path() -> std::path::PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        std::path::PathBuf::from(appdata).join("Screen Notes").join("screen-notes.db")
+    } else {
+        std::path::PathBuf::from("screen-notes.db")
+    }
+}
+
+pub fn run() -> Result<()> {
+    let path = database_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let database = Database::open(&path)?;
+    let service = ScreenNotesService::new(database)?;
+
+    Application::new().with_assets(icons::IconAssets).run(|cx| {
+        let state = cx.new(|_| AppState::new(service));
+        cx.set_global(AppGlobal(state));
+
+        state_update(cx, |state, cx| {
+            state.open_dock(cx);
+            let display = app_display(cx);
+            let notes = state.service.lock().expect("service").open_notes().unwrap_or_default();
+            for note in notes {
+                let mut note = note;
+                note.window.bounds = note.window.restore_for_display(&display);
+                state.open_note(note, cx);
+            }
+        });
+    });
+    Ok(())
+}
+
