@@ -10,7 +10,7 @@ use anyhow::Result;
 use chrono::Utc;
 use gpui::*;
 use gpui::{InteractiveElement, Styled, StatefulInteractiveElement};
-use screen_notes_animation::{clamp_animation_to_display, GenieAnimation, GenieAxis as AnimationAxis};
+use screen_notes_animation::{clamp_animation_to_display, NoteAnimation};
 use screen_notes_domain::{
     grouping::{group_for, group_order}, ApplicationSettings, Color, DateGroup, DisplayInfo, DockCorner,
     DrawingStroke, FolderId, HighlightRegion, NoteFolder, NoteId, NotePalette,
@@ -18,9 +18,9 @@ use screen_notes_domain::{
     TextStylePatch, WindowRect,
 };
 use screen_notes_platform::{
-    clear_window_region, cursor_position, dock_bounds_for, left_button_down, move_window,
+    cursor_position, dock_bounds_for, left_button_down, move_window,
     note_window_title, place_new_note, resize_and_move_window, set_always_on_top,
-    set_genie_region, start_window_drag, window_bounds, GenieAxis,
+    start_window_drag, window_bounds,
 };
 use screen_notes_services::ScreenNotesService;
 use screen_notes_storage::{Database, SaveState};
@@ -120,8 +120,8 @@ fn app_display(cx: &App) -> DisplayInfo {
 }
 
 /// Small target region around the Blackboard button in the dock, used as the
-/// Genie animation destination. Minimized notes live in the board, so the
-/// card must land exactly on that icon rather than on the whole dock column.
+/// minimize destination. Minimized notes live in the board, so the card must
+/// land exactly on that icon rather than on the whole dock column.
 fn board_icon_bounds(dock: WindowRect) -> WindowRect {
     let content_height = 3.0 * 44.0 + 2.0 * 8.0 + 16.0;
     let start_y = dock.y + (dock.height - content_height).max(0.0) / 2.0 + 8.0;
@@ -156,7 +156,9 @@ fn window_options(bounds: WindowRect, title: String, popup: bool) -> WindowOptio
         // through this helper, including the compact 64 px dock, which Windows
         // then silently widened to 280 px while GPUI kept laying it out at
         // 64 px. The result was a blank white strip and a minimize animation
-        // aimed at the wrong x. Notes set their own floor in `open_note`.
+        // aimed at the wrong x. Note cards enforce their floor in
+        // `advance_resize`, which leaves the minimize animation free to shrink
+        // below the interactive minimum.
         ..Default::default()
     }
 }
@@ -206,10 +208,7 @@ impl AppState {
     fn open_note(&mut self, note: StickyNote, cx: &mut App) {
         let id = note.id;
         let title = note_window_title(&id.to_string());
-        let mut options = window_options(note.window.bounds, title.clone(), note.behavior.pinned);
-        // Only note cards need a floor: below ~280x220 the header controls and
-        // the floating format pill start overlapping.
-        options.window_min_size = Some(size(px(280.0), px(220.0)));
+        let options = window_options(note.window.bounds, title.clone(), note.behavior.pinned);
         let view_note = note.clone();
         let view_settings = self.settings_copy();
         let view_folders = self.service.lock().expect("service").list_folders().unwrap_or_default();
@@ -821,7 +820,7 @@ struct NoteView {
     selection: std::ops::Range<usize>,
     undo: Vec<RichTextDocument>,
     redo: Vec<RichTextDocument>,
-    animation: Option<GenieAnimation>,
+    animation: Option<NoteAnimation>,
     animation_start: Option<Instant>,
     minimize_done: bool,
     /// The insertion point blinks while the editor owns focus.
@@ -1648,7 +1647,7 @@ impl NoteView {
         false
     }
 
-    /// Starts the Genie state machine. Frames are advanced from `render`,
+    /// Starts the minimize state machine. Frames are advanced from `render`,
     /// where the live native window geometry can also be updated.
     fn start_minimize(&mut self, cx: &mut Context<Self>) {
         if self.animation.is_some() {
@@ -1667,7 +1666,7 @@ impl NoteView {
         let dock = window_bounds(screen_notes_platform::dock_window_title())
             .unwrap_or_else(|| dock_bounds_for(&display, settings.dock_offset_px, settings.dock_corner));
         let board_icon = board_icon_bounds(dock);
-        let mut animation = GenieAnimation::new(
+        let mut animation = NoteAnimation::new(
             self.id,
             screen_notes_animation::AnimationKind::Minimize,
             from,
@@ -1684,17 +1683,22 @@ impl NoteView {
     }
 
     /// Advances the animation by wall-clock time, resizes and moves the real
-    /// native window, clips it into the genie silhouette, and commits the
-    /// minimized state only on completion.
-    fn drive_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
+    /// native window, and commits the minimized state on completion.
+    ///
+    /// The card simply scales down into the board icon while keeping its
+    /// aspect ratio; the window is never clipped to a deformed silhouette.
+    fn drive_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(animation) = self.animation.as_mut() else {
-            return 0.0;
+            return;
         };
         let elapsed = self
             .animation_start
             .map(|start| start.elapsed().as_millis().min(u128::from(u64::MAX)) as u32)
             .unwrap_or(0);
-        if !animation.reduced_motion {
+        // Only rewind while the animation is still running. Resetting after it
+        // has completed would snap the card back to its start position for the
+        // settle frames, which looked like a flash.
+        if !animation.reduced_motion && !animation.is_finished() {
             animation.elapsed_ms = 0;
             let _ = animation.tick(elapsed.min(animation.duration_ms));
         }
@@ -1704,42 +1708,20 @@ impl NoteView {
         // window while GPUI is drawing the frame.
         queue_window_geometry(
             cx,
-            title.clone(),
+            title,
             geometry.x,
             geometry.y,
-            geometry.width.max(80.0),
-            geometry.height.max(60.0),
+            geometry.width.max(1.0),
+            geometry.height.max(1.0),
         );
 
-        // The native window is only a rectangle. Clipping it to a tapered
-        // strip anchored on the dock side is what makes the card actually
-        // deform like Apple's genie instead of just shrinking.
-        let shape = animation.genie_shape();
-        let axis = match shape.axis {
-            AnimationAxis::Horizontal => GenieAxis::Horizontal,
-            AnimationAxis::Vertical => GenieAxis::Vertical,
-        };
-        if shape.deformation > 0.02 && shape.deformation < 0.995 {
-            set_genie_region(
-                &title,
-                geometry.width,
-                geometry.height,
-                axis,
-                shape.direction,
-                shape.deformation,
-            );
-        } else {
-            clear_window_region(&title);
-        }
-
-        // Hold the exact target geometry for a few frames so the card visibly
-        // settles inside the board icon before the window is removed.
-        let settled = animation.reduced_motion || elapsed >= animation.duration_ms + 60;
+        // Hold the final icon-sized frame briefly so the card visibly lands
+        // before the window is removed.
+        let settled = animation.reduced_motion || elapsed >= animation.duration_ms + 40;
         if animation.is_finished() && settled {
             if !self.minimize_done {
                 self.minimize_done = true;
                 let id = self.id;
-                clear_window_region(&title);
                 window.defer(cx, move |window, cx| {
                     state_update(cx, |state, cx| state.minimize_note(id, cx));
                     window.remove_window();
@@ -1749,10 +1731,9 @@ impl NoteView {
             }
             self.animation = None;
             self.animation_start = None;
-            return 0.0;
+            return;
         }
         window.request_animation_frame();
-        shape.deformation
     }
 }
 

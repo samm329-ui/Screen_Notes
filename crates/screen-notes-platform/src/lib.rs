@@ -89,9 +89,9 @@ fn window_border(handle: windows::Win32::Foundation::HWND) -> (i32, i32) {
     )
 }
 
-/// Moves a native window identified by its unique title. Used by the Genie
-/// animation to converge the card toward the basket icon. `x`/`y` are logical
-/// client-area coordinates, matching GPUI's own `window.bounds()`.
+/// Moves a native window identified by its unique title. Used by the note
+/// minimize animation to converge the card toward the basket icon. `x`/`y`
+/// are logical client-area coordinates, matching GPUI's own `window.bounds()`.
 #[cfg(target_os = "windows")]
 pub fn move_window(title: &str, x: f32, y: f32) -> bool {
     use windows::core::HSTRING;
@@ -166,134 +166,6 @@ pub fn resize_and_move_window(title: &str, x: f32, y: f32, width: f32, height: f
 
 #[cfg(not(target_os = "windows"))]
 pub fn resize_and_move_window(_title: &str, _x: f32, _y: f32, _width: f32, _height: f32) -> bool {
-    false
-}
-
-/// Which screen axis the genie strip points along.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GenieAxis {
-    Horizontal,
-    Vertical,
-}
-
-/// Clips a window to a tapered strip anchored on the side facing the dock.
-/// The native window keeps its own rectangular bounds, so this is the part
-/// that actually *deforms* the silhouette instead of merely scaling it.
-/// `width`/`height` are logical pixels of the current window bounds;
-/// `direction` is +1 toward the right/bottom edge and -1 toward the left/top.
-#[cfg(target_os = "windows")]
-pub fn set_genie_region(
-    title: &str,
-    width: f32,
-    height: f32,
-    axis: GenieAxis,
-    direction: i8,
-    deformation: f32,
-) -> bool {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::{HWND, POINT};
-    use windows::Win32::Graphics::Gdi::{CreatePolygonRgn, DeleteObject, SetWindowRgn, WINDING};
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-
-    let wide = HSTRING::from(title);
-    let handle: HWND = unsafe { FindWindowW(None, &wide) }.unwrap_or_default();
-    if handle.0.is_null() {
-        return false;
-    }
-    let scale = (unsafe { GetDpiForWindow(handle) } as f32 / 96.0).max(1.0);
-    let w = (width * scale).max(4.0);
-    let h = (height * scale).max(4.0);
-    let d = deformation.clamp(0.0, 1.0);
-    let forward = direction >= 0;
-
-    // Build the outline in logical coordinates, then scale to physical ones.
-    let mut outline: Vec<(f32, f32)> = Vec::with_capacity(18);
-    const STEPS: usize = 8;
-    match axis {
-        GenieAxis::Horizontal => {
-            // The strip keeps the edge nearest the dock and pulls the far
-            // edge in. A gentle sine pinch and a top-to-bottom taper give the
-            // curved "genie" waist rather than a plain rectangle.
-            let strip = w * (1.0 - 0.86 * d);
-            let near = if forward { w - strip } else { 0.0 };
-            for i in 0..=STEPS {
-                let v = i as f32 / STEPS as f32;
-                let left = near + strip * (0.04 * d + 0.10 * d * (std::f32::consts::PI * v).sin());
-                outline.push((left, h * v));
-            }
-            for i in (0..=STEPS).rev() {
-                let v = i as f32 / STEPS as f32;
-                let right = near + strip * (1.0 - 0.20 * d * v);
-                outline.push((right, h * v));
-            }
-        }
-        GenieAxis::Vertical => {
-            let strip = h * (1.0 - 0.86 * d);
-            let near = if forward { h - strip } else { 0.0 };
-            for i in 0..=STEPS {
-                let v = i as f32 / STEPS as f32;
-                let top = near + strip * (0.04 * d + 0.10 * d * (std::f32::consts::PI * v).sin());
-                outline.push((w * v, top));
-            }
-            for i in (0..=STEPS).rev() {
-                let v = i as f32 / STEPS as f32;
-                let bottom = near + strip * (1.0 - 0.20 * d * v);
-                outline.push((w * v, bottom));
-            }
-        }
-    }
-
-    let points: Vec<POINT> = outline
-        .into_iter()
-        .map(|(px, py)| POINT {
-            x: (px * scale).round() as i32,
-            y: (py * scale).round() as i32,
-        })
-        .collect();
-    let region = unsafe { CreatePolygonRgn(&points, WINDING) };
-    if region.0.is_null() {
-        return false;
-    }
-    // On success Windows takes ownership of the region; on failure we must
-    // release it ourselves or every animation frame leaks a GDI object.
-    if unsafe { SetWindowRgn(handle, Some(region), true) } == 0 {
-        let _ = unsafe { DeleteObject(region.into()) };
-        return false;
-    }
-    true
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn set_genie_region(
-    _title: &str,
-    _width: f32,
-    _height: f32,
-    _axis: GenieAxis,
-    _direction: i8,
-    _deformation: f32,
-) -> bool {
-    false
-}
-
-/// Restores the normal rectangular window outline after a genie transition.
-#[cfg(target_os = "windows")]
-pub fn clear_window_region(title: &str) -> bool {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::SetWindowRgn;
-    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-
-    let wide = HSTRING::from(title);
-    let handle: HWND = unsafe { FindWindowW(None, &wide) }.unwrap_or_default();
-    if handle.0.is_null() {
-        return false;
-    }
-    (unsafe { SetWindowRgn(handle, None, true) }) != 0
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn clear_window_region(_title: &str) -> bool {
     false
 }
 
