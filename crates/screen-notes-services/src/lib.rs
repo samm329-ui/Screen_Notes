@@ -125,10 +125,42 @@ impl ScreenNotesService {
         Ok(Some(note.behavior.pinned))
     }
 
+    /// Renames a note in place. The note keeps its identity and creation time.
+    pub fn rename_note(&mut self, id: NoteId, title: Option<String>) -> Result<bool> {
+        let Some(mut note) = self.database.get_note(id)? else {
+            return Ok(false);
+        };
+        note.title = title.filter(|name| !name.trim().is_empty()).map(|name| name.trim().to_string());
+        note.touch();
+        self.queue_change(&note)?;
+        Ok(true)
+    }
+
+    /// Persists geometry reported by the native window after a drag or resize.
+    pub fn set_note_bounds(&mut self, id: NoteId, bounds: WindowRect) -> Result<bool> {
+        let Some(mut note) = self.database.get_note(id)? else {
+            return Ok(false);
+        };
+        note.window.bounds = bounds;
+        note.touch();
+        self.queue_change(&note)?;
+        Ok(true)
+    }
+
     pub fn create_folder(&mut self, name: &str) -> Result<NoteFolder> {
         let folder = NoteFolder::new(name);
         self.database.insert_folder(&folder)?;
         Ok(folder)
+    }
+
+    /// Renames an existing folder without touching the notes inside it.
+    pub fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<bool> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(false);
+        }
+        self.database.rename_folder(id, name)?;
+        Ok(true)
     }
 
     pub fn list_folders(&self) -> Result<Vec<NoteFolder>> {
@@ -242,6 +274,43 @@ mod tests {
         let loaded = service.get_note(note.id).unwrap().unwrap();
         assert_eq!(loaded.organization.folder, None);
         assert_eq!(loaded.created_at, note.created_at);
+    }
+
+    #[test]
+    fn rename_note_preserves_identity_and_creation_time() {
+        let mut service = service();
+        let note = service.create_note(rect()).unwrap();
+        let id = note.id;
+        let created = note.created_at;
+        assert!(service.rename_note(id, Some("  Meeting notes  ".into())).unwrap());
+        let loaded = service.get_note(id).unwrap().unwrap();
+        assert_eq!(loaded.title.as_deref(), Some("Meeting notes"));
+        assert_eq!(loaded.id, id);
+        assert_eq!(loaded.created_at, created);
+
+        assert!(service.rename_note(id, Some("   ".into())).unwrap());
+        assert_eq!(service.get_note(id).unwrap().unwrap().title, None);
+    }
+
+    #[test]
+    fn rename_folder_keeps_member_notes() {
+        let mut service = service();
+        let note = service.create_note(rect()).unwrap();
+        let folder = service.create_folder("Old").unwrap();
+        assert!(service.assign_folder(note.id, Some(folder.id)).unwrap());
+        assert!(service.rename_folder(folder.id, "Renamed").unwrap());
+        assert_eq!(service.list_folders().unwrap()[0].name, "Renamed");
+        assert_eq!(service.get_note(note.id).unwrap().unwrap().organization.folder, Some(folder.id));
+        assert!(!service.rename_folder(folder.id, "  ").unwrap());
+    }
+
+    #[test]
+    fn set_note_bounds_is_persisted() {
+        let mut service = service();
+        let note = service.create_note(rect()).unwrap();
+        let moved = WindowRect::new(240.0, 180.0, 420.0, 300.0);
+        assert!(service.set_note_bounds(note.id, moved).unwrap());
+        assert_eq!(service.get_note(note.id).unwrap().unwrap().window.bounds, moved);
     }
 
     #[test]
