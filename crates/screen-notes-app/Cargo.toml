@@ -1,0 +1,14 @@
+[package]
+name = "screen-notes-app"
+version = "0.1.0"
+edition = "2021"
+description = "GPUI presentation layer for Screen Notes"
+
+[dependencies]
+anyhow = "1"
+gpui = "=0.2.2"
+screen-notes-domain = { path = "../screen-notes-domain" }
+screen-notes-services = { path = "../screen-notes-services" }
+screen-notes-storage = { path = "../screen-notes-storage" }
+screen-notes-platform = { path = "../screen-notes-platform" }
+screen-notes-animation = { path = "../screen-notes-animation" }
