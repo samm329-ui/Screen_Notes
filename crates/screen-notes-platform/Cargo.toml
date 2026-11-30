@@ -1,0 +1,11 @@
+[package]
+name = "screen-notes-platform"
+version = "0.1.0"
+edition = "2021"
+description = "Windows native window and display adapter for Screen Notes"
+
+[dependencies]
+screen-notes-domain = { path = "../screen-notes-domain" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
