@@ -1,0 +1,4 @@
+[diag] genie complete id=NoteId(0a34a189-b6db-484d-ab7a-7f908d424c4b) elapsed=525
+[diag] genie defer fired id=NoteId(0a34a189-b6db-484d-ab7a-7f908d424c4b)
+[diag] minimize_note id=NoteId(0a34a189-b6db-484d-ab7a-7f908d424c4b) committed=true
+[diag] defer remove_window called
