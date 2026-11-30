@@ -1,0 +1,289 @@
+//! Desktop platform adapter. All Windows-specific code is confined here so
+//! the domain, services and animation crates remain portable to mobile.
+
+use screen_notes_domain::{DisplayInfo, DockCorner, WindowRect};
+
+/// Unique title token used to locate a GPUI window from native code.
+/// Each note window is created with a title containing its id.
+pub fn note_window_title(note_id: &str) -> String {
+    format!("Screen Notes · {}", note_id)
+}
+
+pub fn dock_window_title() -> &'static str {
+    "Screen Notes Dock"
+}
+
+/// Primary display geometry in logical pixels.
+#[cfg(target_os = "windows")]
+pub fn primary_display() -> DisplayInfo {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
+    DisplayInfo {
+        width: width.max(800.0),
+        height: height.max(600.0),
+        scale_factor: 1.0,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn primary_display() -> DisplayInfo {
+    DisplayInfo::default()
+}
+
+/// Applies native always-on-top to a window identified by its unique title.
+/// Returns false when no matching window exists, so callers can report the
+/// limitation rather than pretend the pin succeeded.
+#[cfg(target_os = "windows")]
+pub fn set_always_on_top(title: &str, enabled: bool) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE,
+    };
+
+    let wide = HSTRING::from(title);
+    let handle: HWND = unsafe { FindWindowW(None, &wide) }.unwrap_or_default();
+    if handle.0.is_null() {
+        return false;
+    }
+    let insertion = if enabled { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let result = unsafe {
+        SetWindowPos(
+            handle,
+            Some(insertion),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+    result.is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_always_on_top(_title: &str, _enabled: bool) -> bool {
+    false
+}
+
+/// Moves a native window identified by its unique title. Used by the Genie
+/// animation to converge the card toward the basket icon.
+#[cfg(target_os = "windows")]
+pub fn move_window(title: &str, x: f32, y: f32) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    let wide = HSTRING::from(title);
+    let handle: HWND = unsafe { FindWindowW(None, &wide) }.unwrap_or_default();
+    if handle.0.is_null() {
+        return false;
+    }
+    // GPUI geometry is logical pixels; SetWindowPos takes physical pixels.
+    let dpi = unsafe { GetDpiForWindow(handle) } as f32;
+    let scale = (dpi / 96.0).max(1.0);
+    unsafe {
+        SetWindowPos(
+            handle,
+            None,
+            (x * scale).round() as i32,
+            (y * scale).round() as i32,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn move_window(_title: &str, _x: f32, _y: f32) -> bool {
+    false
+}
+
+/// Begin a native window drag from a custom title-bar element. `x`/`y` are
+/// logical GPUI coordinates; Windows needs physical pixels.
+#[cfg(target_os = "windows")]
+pub fn start_window_drag(title: &str) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN,
+    };
+
+    let wide = HSTRING::from(title);
+    let handle: HWND = unsafe { FindWindowW(None, &wide) }.unwrap_or_default();
+    if handle.0.is_null() {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            Some(handle),
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTCAPTION as usize),
+            LPARAM(0),
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_window_drag(_title: &str) -> bool {
+    false
+}
+
+/// Current on-screen bounds of a named window, in logical pixels. Used to
+/// aim animations at the dock icon's real position while the dock expands.
+#[cfg(target_os = "windows")]
+pub fn window_bounds(title: &str) -> Option<WindowRect> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+
+    let wide = HSTRING::from(title);
+    let handle: HWND = unsafe { FindWindowW(None, &wide) }.ok()?;
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(handle, &mut rect) }.ok()?;
+    let scale = (unsafe { GetDpiForWindow(handle) } as f32 / 96.0).max(1.0);
+    Some(WindowRect::new(
+        rect.left as f32 / scale,
+        rect.top as f32 / scale,
+        (rect.right - rect.left) as f32 / scale,
+        (rect.bottom - rect.top) as f32 / scale,
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn window_bounds(_title: &str) -> Option<WindowRect> {
+    None
+}
+
+/// Current cursor position in the logical pixel space of the given window.
+/// GPUI reports window-local coordinates; dragging needs a stable global
+/// reference even while the window itself is moving.
+#[cfg(target_os = "windows")]
+pub fn cursor_position(title: &str) -> (f32, f32) {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetCursorPos};
+
+    let wide = HSTRING::from(title);
+    let handle: HWND = unsafe { FindWindowW(None, &wide) }.unwrap_or_default();
+    let mut point = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut point) };
+    let scale = if handle.0.is_null() {
+        1.0
+    } else {
+        (unsafe { GetDpiForWindow(handle) } as f32 / 96.0).max(1.0)
+    };
+    (point.x as f32 / scale, point.y as f32 / scale)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn cursor_position(_title: &str) -> (f32, f32) {
+    (0.0, 0.0)
+}
+
+/// Reads plain text from the system clipboard. GPUI's own clipboard path is
+/// used first by the UI; this is the native fallback for text-only sources.
+#[cfg(target_os = "windows")]
+pub fn read_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let data = GetClipboardData(CF_UNICODETEXT.0 as u32);
+        let text = data.ok().and_then(|handle| {
+            let pointer = windows::Win32::System::Memory::GlobalLock(HGLOBAL(handle.0)) as *const u16;
+            if pointer.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *pointer.add(len) != 0 {
+                len += 1;
+            }
+            let value = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, len));
+            let _ = windows::Win32::System::Memory::GlobalUnlock(HGLOBAL(handle.0));
+            Some(value)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_clipboard_text() -> Option<String> {
+    None
+}
+
+/// Chooses a safe, slightly cascaded position for a new note so multiple
+/// notes never open exactly on top of one another.
+pub fn place_new_note(index: usize, display: &DisplayInfo) -> WindowRect {
+    let width = 320.0f32.min(display.width - 32.0);
+    let height = 260.0f32.min(display.height - 32.0);
+    let step = 26.0;
+    let x = 80.0 + (index as f32 % 8.0) * step;
+    let y = 80.0 + (index as f32 % 6.0) * step;
+    WindowRect::new(x, y, width, height).clamp_to(display.bounds())
+}
+
+/// Dock geometry for a chosen corner. The dock is compact and never dragged.
+pub fn dock_bounds_for(display: &DisplayInfo, offset: f32, corner: DockCorner) -> WindowRect {
+    let width = 64.0f32;
+    let height = 180.0f32.min(display.height - 48.0);
+    let (x, y) = match corner {
+        DockCorner::TopLeft => (offset, offset),
+        DockCorner::TopRight => (display.width - width - offset, offset),
+        DockCorner::BottomLeft => (offset, display.height - height - offset),
+        DockCorner::BottomRight => (display.width - width - offset, display.height - height - offset),
+        DockCorner::RightCenter => (display.width - width - offset, (display.height - height) / 2.0),
+    };
+    WindowRect::new(x, y, width, height)
+}
+
+/// Backwards-compatible right-centred dock geometry.
+pub fn dock_bounds(display: &DisplayInfo, offset: f32) -> WindowRect {
+    dock_bounds_for(display, offset, DockCorner::RightCenter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_titles_are_unique_per_id() {
+        assert_ne!(note_window_title("a"), note_window_title("b"));
+        assert!(note_window_title("a").starts_with("Screen Notes"));
+    }
+
+    #[test]
+    fn new_notes_cascade() {
+        let display = DisplayInfo::default();
+        let first = place_new_note(0, &display);
+        let second = place_new_note(1, &display);
+        assert_ne!(first.x, second.x);
+        assert!(first.x + first.width <= display.width);
+    }
+
+    #[test]
+    fn dock_is_compact_and_right_aligned() {
+        let display = DisplayInfo::default();
+        let bounds = dock_bounds(&display, 12.0);
+        assert!(bounds.width <= 64.0);
+        assert!(bounds.x + bounds.width <= display.width);
+        assert!(bounds.y >= 0.0);
+    }
+}
