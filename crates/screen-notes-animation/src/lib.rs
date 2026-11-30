@@ -124,24 +124,64 @@ impl GenieAnimation {
         1.0 - (1.0 - self.progress()).powi(3)
     }
 
-    /// Geometry of the animating window for the current frame.
+    /// Geometry of the animating window for the current frame. The two genie
+    /// phases apply their own easing, so the raw linear progress is used here.
     pub fn current_geometry(&self) -> WindowRect {
-        let t = self.eased_progress();
+        let t = self.progress();
         match self.kind {
             AnimationKind::Minimize | AnimationKind::Restore => {
                 genie_geometry(self.from, self.to, self.basket, t, self.kind)
             }
             AnimationKind::Expand | AnimationKind::RestoreSize => {
-                interpolate(self.from, self.to, t)
+                interpolate(self.from, self.to, ease_in_out(t))
             }
         }
     }
 
-    /// How strongly the card is deformed into the basket (0 = card, 1 = icon).
+    /// How strongly the card is deformed into the basket (0 = card, 1 = fully
+    /// squashed sliver). The clip region peaks at the end of the squash phase
+    /// and releases again as the sliver lands in the icon.
     pub fn deformation(&self) -> f32 {
         match self.kind {
-            AnimationKind::Minimize | AnimationKind::Restore => self.eased_progress(),
+            AnimationKind::Minimize | AnimationKind::Restore => {
+                let t = self.progress();
+                if t <= SQUASH_END {
+                    ease_in_out(t / SQUASH_END)
+                } else {
+                    1.0 - ease_in_out((t - SQUASH_END) / (1.0 - SQUASH_END))
+                }
+            }
             _ => 0.0,
+        }
+    }
+
+    /// Axis and direction of the genie strip, derived from the actual start
+    /// and destination centres so it always leans toward the dock icon.
+    pub fn genie_shape(&self) -> GenieShape {
+        let (start, end) = match self.kind {
+            AnimationKind::Minimize => (self.from, self.basket),
+            AnimationKind::Restore => (self.basket, self.to),
+            _ => (self.from, self.to),
+        };
+        let (sx, sy) = start.center();
+        let (ex, ey) = end.center();
+        let dx = ex - sx;
+        let dy = ey - sy;
+        let axis = if dx.abs() >= dy.abs() {
+            GenieAxis::Horizontal
+        } else {
+            GenieAxis::Vertical
+        };
+        let direction = match axis {
+            GenieAxis::Horizontal if dx >= 0.0 => 1,
+            GenieAxis::Horizontal => -1,
+            GenieAxis::Vertical if dy >= 0.0 => 1,
+            GenieAxis::Vertical => -1,
+        };
+        GenieShape {
+            axis,
+            direction,
+            deformation: self.deformation(),
         }
     }
 
@@ -159,8 +199,43 @@ fn interpolate(from: WindowRect, to: WindowRect, t: f32) -> WindowRect {
     )
 }
 
-/// Genie-style path: the card first leans toward the basket, then collapses
-/// its long axis into the icon while converging on the target centre.
+/// Axis along which the card is sucked into the dock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenieAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Geometry of the clip applied to the live window each frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GenieShape {
+    pub axis: GenieAxis,
+    /// +1 toward the right/bottom edge, -1 toward the left/top edge.
+    pub direction: i8,
+    pub deformation: f32,
+}
+
+/// Fraction of the transition spent squashing before the sliver travels.
+const SQUASH_END: f32 = 0.58;
+/// Width/height of the sliver at the end of the squash phase.
+const SLIVER: f32 = 18.0;
+
+/// Symmetric ease-in-out. Apple's genie eases into the squash and eases out
+/// of the landing, unlike the old cubic ease-out that only decelerated.
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Genie-style path, in two stages:
+/// 1. The card squashes into a thin sliver. The edge nearest the dock stays
+///    anchored, so it visibly leans toward the icon instead of scaling about
+///    its centre like an ordinary resize.
+/// 2. The sliver travels into the dock and expands back to the icon size.
 fn genie_geometry(
     from: WindowRect,
     to: WindowRect,
@@ -174,17 +249,43 @@ fn genie_geometry(
     };
     let (sx, sy) = start.center();
     let (ex, ey) = end.center();
+    let dx = ex - sx;
+    let dy = ey - sy;
+    let horizontal = dx.abs() >= dy.abs();
+    let squash_t = (t / SQUASH_END).clamp(0.0, 1.0);
+    let travel_t = ((t - SQUASH_END) / (1.0 - SQUASH_END)).clamp(0.0, 1.0);
+    let squash = ease_in_out(squash_t);
+    let travel = ease_in_out(travel_t);
     let target_width = end.width.max(8.0);
     let target_height = end.height.max(8.0);
-    // Non-linear squash: the card narrows quickly into a tall sliver, then
-    // the sliver is drawn down into the basket icon. This is the characteristic
-    // Genie silhouette rather than a uniform fade or scale.
-    let width_t = t.powf(0.45).clamp(0.0, 1.0);
-    let height_t = t.powf(1.8).clamp(0.0, 1.0);
-    let width = start.width + (target_width - start.width) * width_t;
-    let height = start.height + (target_height - start.height) * height_t;
-    let cx = sx + (ex - sx) * t;
-    let cy = sy + (ey - sy) * t;
+
+    let (w1, h1, cx1, cy1) = if horizontal {
+        let w = start.width + (SLIVER.min(start.width) - start.width) * squash;
+        let h = start.height + (target_height - start.height) * 0.12 * squash;
+        // Keep the near edge fixed while the far edge sweeps in.
+        let cx = if dx >= 0.0 {
+            sx + start.width / 2.0 - w / 2.0
+        } else {
+            sx - start.width / 2.0 + w / 2.0
+        };
+        let cy = sy + (ey - sy) * 0.18 * squash;
+        (w, h, cx, cy)
+    } else {
+        let w = start.width + (target_width - start.width) * 0.12 * squash;
+        let h = start.height + (SLIVER.min(start.height) - start.height) * squash;
+        let cy = if dy >= 0.0 {
+            sy + start.height / 2.0 - h / 2.0
+        } else {
+            sy - start.height / 2.0 + h / 2.0
+        };
+        let cx = sx + (ex - sx) * 0.18 * squash;
+        (w, h, cx, cy)
+    };
+
+    let width = w1 + (target_width - w1) * travel;
+    let height = h1 + (target_height - h1) * travel;
+    let cx = cx1 + (ex - cx1) * travel;
+    let cy = cy1 + (ey - cy1) * travel;
     WindowRect::new(cx - width / 2.0, cy - height / 2.0, width, height)
 }
 
@@ -309,5 +410,51 @@ mod tests {
         animation.start();
         animation.tick(100);
         assert_eq!(animation.deformation(), 0.0);
+    }
+
+    #[test]
+    fn squash_anchors_the_edge_facing_the_dock() {
+        let from = WindowRect::new(100.0, 100.0, 300.0, 240.0);
+        let basket = WindowRect::new(1480.0, 400.0, 28.0, 28.0);
+        let mut animation = GenieAnimation::new(
+            note_id(), AnimationKind::Minimize, from, from, basket, false,
+        );
+        animation.start();
+        // Halfway through the squash the right edge has barely moved while
+        // the left edge has swept toward it.
+        animation.elapsed_ms = (GenieAnimation::MINIMIZE_MS as f32 * 0.29) as u32;
+        let mid = animation.current_geometry();
+        assert!((mid.x + mid.width - (from.x + from.width)).abs() < 6.0);
+        assert!(mid.x > from.x + 40.0);
+        assert!(mid.width < from.width * 0.7);
+    }
+
+    #[test]
+    fn deformation_peaks_at_squash_end_and_releases_at_landing() {
+        let (from, _, basket) = rects();
+        let mut animation = GenieAnimation::new(
+            note_id(), AnimationKind::Minimize, from, from, basket, false,
+        );
+        animation.start();
+        animation.elapsed_ms = 0;
+        assert!(animation.deformation() < 0.01);
+        animation.elapsed_ms = (GenieAnimation::MINIMIZE_MS as f32 * 0.58) as u32;
+        assert!((animation.deformation() - 1.0).abs() < 0.02);
+        animation.elapsed_ms = GenieAnimation::MINIMIZE_MS;
+        assert!(animation.deformation() < 0.01);
+    }
+
+    #[test]
+    fn genie_shape_points_toward_the_dock() {
+        let (from, _, basket) = rects();
+        let mut animation = GenieAnimation::new(
+            note_id(), AnimationKind::Minimize, from, from, basket, false,
+        );
+        animation.start();
+        animation.elapsed_ms = 100;
+        let shape = animation.genie_shape();
+        assert_eq!(shape.axis, GenieAxis::Horizontal);
+        assert_eq!(shape.direction, 1);
+        assert!(shape.deformation > 0.0 && shape.deformation <= 1.0);
     }
 }

@@ -10,7 +10,7 @@ use anyhow::Result;
 use chrono::Utc;
 use gpui::*;
 use gpui::{InteractiveElement, Styled, StatefulInteractiveElement};
-use screen_notes_animation::{clamp_animation_to_display, GenieAnimation};
+use screen_notes_animation::{clamp_animation_to_display, GenieAnimation, GenieAxis as AnimationAxis};
 use screen_notes_domain::{
     grouping::{group_for, group_order}, ApplicationSettings, Color, DateGroup, DisplayInfo, DockCorner,
     DrawingStroke, FolderId, HighlightRegion, NoteFolder, NoteId, NotePalette,
@@ -18,12 +18,14 @@ use screen_notes_domain::{
     TextStylePatch, WindowRect,
 };
 use screen_notes_platform::{
-    cursor_position, dock_bounds_for, left_button_down, move_window, note_window_title,
-    place_new_note, resize_and_move_window, set_always_on_top, start_window_drag, window_bounds,
+    clear_window_region, cursor_position, dock_bounds_for, left_button_down, move_window,
+    note_window_title, place_new_note, resize_and_move_window, set_always_on_top,
+    set_genie_region, start_window_drag, window_bounds, GenieAxis,
 };
 use screen_notes_services::ScreenNotesService;
 use screen_notes_storage::{Database, SaveState};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -1302,7 +1304,8 @@ impl NoteView {
     }
 
     /// Advances the animation by wall-clock time, resizes and moves the real
-    /// native window, and commits the minimized state only on completion.
+    /// native window, clips it into the genie silhouette, and commits the
+    /// minimized state only on completion.
     fn drive_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
         let Some(animation) = self.animation.as_mut() else {
             return 0.0;
@@ -1311,22 +1314,50 @@ impl NoteView {
             .animation_start
             .map(|start| start.elapsed().as_millis().min(u128::from(u64::MAX)) as u32)
             .unwrap_or(0);
-        animation.elapsed_ms = elapsed.min(animation.duration_ms);
+        if !animation.reduced_motion {
+            animation.elapsed_ms = 0;
+            let _ = animation.tick(elapsed.min(animation.duration_ms));
+        }
         let geometry = animation.current_geometry();
-        window.resize(size(px(geometry.width.max(80.0)), px(geometry.height.max(60.0))));
-        move_window(
-            &note_window_title(&self.id.to_string()),
+        let title = note_window_title(&self.id.to_string());
+        resize_and_move_window(
+            &title,
             geometry.x,
             geometry.y,
+            geometry.width.max(80.0),
+            geometry.height.max(60.0),
         );
+
+        // The native window is only a rectangle. Clipping it to a tapered
+        // strip anchored on the dock side is what makes the card actually
+        // deform like Apple's genie instead of just shrinking.
+        let shape = animation.genie_shape();
+        let axis = match shape.axis {
+            AnimationAxis::Horizontal => GenieAxis::Horizontal,
+            AnimationAxis::Vertical => GenieAxis::Vertical,
+        };
+        if shape.deformation > 0.02 && shape.deformation < 0.995 {
+            set_genie_region(
+                &title,
+                geometry.width,
+                geometry.height,
+                axis,
+                shape.direction,
+                shape.deformation,
+            );
+        } else {
+            clear_window_region(&title);
+        }
 
         // Hold the exact target geometry for a few frames so the card visibly
         // settles inside the board icon before the window is removed.
-        if animation.is_finished() || elapsed >= animation.duration_ms + 60 {
+        let settled = animation.reduced_motion || elapsed >= animation.duration_ms + 60;
+        if animation.is_finished() && settled {
             if !self.minimize_done {
                 self.minimize_done = true;
                 let id = self.id;
                 eprintln!("[diag] genie complete id={id:?} elapsed={elapsed}");
+                clear_window_region(&title);
                 window.defer(cx, move |window, cx| {
                     eprintln!("[diag] genie defer fired id={id:?}");
                     state_update(cx, |state, cx| state.minimize_note(id, cx));
@@ -1341,7 +1372,7 @@ impl NoteView {
             return 0.0;
         }
         window.request_animation_frame();
-        animation.deformation()
+        shape.deformation
     }
 }
 
@@ -1851,6 +1882,23 @@ fn format_button(
             svg()
                 .path(icons::icon_path(
                     icon,
+                    if accent { "accent" } else { "light" },
+                ))
+                .w(px(15.0))
+                .h(px(15.0))
+                .text_color(rgb(if accent { 0xFFC947 } else { 0xFFFFFF })),
+        )
+        .id(id)
+        .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
+}
+
+fn insertion_bar() -> impl IntoElement {
+    div()
+        .w(px(2.0))
+        .h(px(17.0))
+        .mx(px(1.0))
+        .rounded(px(1.0))
+        .flex_shrink_0()
         .bg(rgb(0x25292E))
 }
 
@@ -2155,23 +2203,6 @@ fn render_document(
                 .child(interactive)
                 .into_any_element(),
         );
-    }
-    div().w_full().children(elements)
-}
-            run.text.clone(),
-            start,
-            &run.style,
-            selected,
-            run_caret,
-        ));
-        elements.push(element.into_any_element());
-    }
-    if document.runs.is_empty() {
-        if let Some((_, visible)) = caret {
-            if visible {
-                elements.push(div().flex().items_center().child(insertion_bar()).into_any_element());
-            }
-        }
     }
     div().w_full().children(elements)
 }
@@ -2987,6 +3018,23 @@ pub fn run() -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let database = Database::open(&path)?;
+    let service = ScreenNotesService::new(database)?;
+
+    Application::new().with_assets(icons::IconAssets).run(|cx| {
+        let state = cx.new(|_| AppState::new(service));
+        cx.set_global(AppGlobal(state));
+
+        state_update(cx, |state, cx| {
+            state.open_dock(cx);
+            let display = app_display(cx);
+            let notes = state.service.lock().expect("service").open_notes().unwrap_or_default();
+            for note in notes {
+                let mut note = note;
+                note.window.bounds = note.window.restore_for_display(&display);
+                state.open_note(note, cx);
+            }
+        });
+    });
     Ok(())
 }
 
@@ -3074,22 +3122,5 @@ mod tests {
         let runs = flow_text_runs(flow, &(1..3), Some((2, true)));
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), flow.text.len());
     }
-}
-
-        let state = cx.new(|_| AppState::new(service));
-        cx.set_global(AppGlobal(state));
-
-        state_update(cx, |state, cx| {
-            state.open_dock(cx);
-            let display = app_display(cx);
-            let notes = state.service.lock().expect("service").open_notes().unwrap_or_default();
-            for note in notes {
-                let mut note = note;
-                note.window.bounds = note.window.restore_for_display(&display);
-                state.open_note(note, cx);
-            }
-        });
-    });
-    Ok(())
 }
 
