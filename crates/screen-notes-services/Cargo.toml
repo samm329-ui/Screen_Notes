@@ -1,0 +1,10 @@
+[package]
+name = "screen-notes-services"
+version = "0.1.0"
+edition = "2021"
+description = "Application use cases and debounced autosave for Screen Notes"
+
+[dependencies]
+screen-notes-domain = { path = "../screen-notes-domain" }
+screen-notes-storage = { path = "../screen-notes-storage" }
+anyhow = "1"
