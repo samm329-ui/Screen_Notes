@@ -14,7 +14,7 @@ use screen_notes_animation::{clamp_animation_to_display, GenieAnimation, GenieAx
 use screen_notes_domain::{
     grouping::{group_for, group_order}, ApplicationSettings, Color, DateGroup, DisplayInfo, DockCorner,
     DrawingStroke, FolderId, HighlightRegion, NoteFolder, NoteId, NotePalette,
-    NotePresentation, Point as DocPoint, RichTextDocument, StrokeTool, StickyNote, TextStyle,
+    Point as DocPoint, RichTextDocument, StrokeTool, StickyNote, TextStyle,
     TextStylePatch, WindowRect,
 };
 use screen_notes_platform::{
@@ -55,6 +55,17 @@ impl Global for AppGlobal {}
 fn state_update<R>(cx: &mut App, f: impl FnOnce(&mut AppState, &mut App) -> R) -> R {
     let state = cx.global::<AppGlobal>().0.clone();
     state.update(cx, |state, cx| f(state, cx))
+}
+
+/// Flush every open note before quitting so a debounced save cannot be lost.
+fn quit_app(cx: &mut App) {
+    let handles: Vec<WindowHandle<NoteView>> = state_update(cx, |state, _| {
+        state.note_windows.lock().expect("windows").values().cloned().collect()
+    });
+    for handle in handles {
+        let _ = handle.update(cx, |view, _, cx| view.persist(cx));
+    }
+    cx.quit();
 }
 
 /// GPUI works in logical pixels; Windows `GetSystemMetrics` returns physical
@@ -107,6 +118,9 @@ fn window_options(bounds: WindowRect, title: String, popup: bool) -> WindowOptio
         is_movable: true,
         is_resizable: true,
         is_minimizable: false,
+        // Keep windows above the size where the card header and tool strip
+        // start colliding with each other.
+        window_min_size: Some(size(px(280.0), px(220.0))),
         ..Default::default()
     }
 }
@@ -611,6 +625,31 @@ impl Render for DockView {
             .child(self.button("settings", "Settings", 2, cx, |cx| {
                 state_update(cx, |state, cx| state.toggle_settings(cx));
             }))
+            // Small quit affordance in the dock corner. It closes the whole
+            // application, not just the dock window.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(2.0))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xF3D9D9)))
+                    .id("dock-quit")
+                    .on_click(cx.listener(|_, _, _, cx| quit_app(cx)))
+                    .child(
+                        svg()
+                            .path(icons::icon_path("close", "muted"))
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .text_color(rgb(0x6E6A7A)),
+                    ),
+            )
     }
 }
 
@@ -638,7 +677,6 @@ struct NoteView {
     background: Color,
     scroll: f32,
     pinned: bool,
-    saved: bool,
     selection: std::ops::Range<usize>,
     undo: Vec<RichTextDocument>,
     redo: Vec<RichTextDocument>,
@@ -662,7 +700,10 @@ struct NoteView {
     /// Title editing is a lightweight in-place editor in the card header.
     editing_title: bool,
     title_buffer: String,
-    expanded: bool,
+    /// The title editor owns keys only while this handle is focused.
+    title_focus: FocusHandle,
+    /// Set when the eraser removed part of a stroke during this gesture.
+    erased_any: bool,
     folders: Vec<NoteFolder>,
     folder_label: String,
     resizing: Option<ResizeGesture>,
@@ -673,7 +714,6 @@ impl NoteView {
         let mut pending_style = TextStyle::default();
         pending_style.font_size = settings.default_font_size;
         let title = note.title.clone().unwrap_or_else(|| "Untitled note".to_string());
-        let expanded = note.presentation.mode == NotePresentation::Expanded;
         let folder_label = note
             .organization
             .folder
@@ -693,7 +733,6 @@ impl NoteView {
             background: note.appearance.background,
             scroll: note.presentation.scroll_offset,
             pinned: note.behavior.pinned,
-            saved: true,
             selection: 0..0,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -713,7 +752,8 @@ impl NoteView {
             selection_anchor: 0,
             editing_title: false,
             title_buffer: String::new(),
-            expanded,
+            title_focus: cx.focus_handle(),
+            erased_any: false,
             folders,
             folder_label,
             resizing: None,
@@ -744,10 +784,8 @@ impl NoteView {
         .detach();
     }
 
-    /// Coalesce high-frequency edits into one database write. The UI marks
-    /// itself dirty immediately, then flips to Saved only after the write.
+    /// Coalesce high-frequency edits into one database write.
     fn schedule_persist(&mut self, cx: &mut Context<Self>) {
-        self.saved = false;
         self.save_task = None;
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -762,23 +800,58 @@ impl NoteView {
         let len = self.document.len();
         let index = index.min(len);
         self.hover_index = index;
-        if self.selecting {
+        // While not dragging, the hovered index only matters for the next
+        // click. Redrawing on every glyph crossed would make dragging feel
+        // sluggish, so only repaint when the selection actually changes.
+        if self.selecting && self.tool == Tool::Select {
             let (a, b) = (self.selection_anchor.min(index), self.selection_anchor.max(index));
             self.selection = a..b;
+            cx.notify();
         }
-        cx.notify();
     }
 
+    /// Style that typing should inherit. With a selection this is the style of
+    /// its first character; with a collapsed caret it is the style of the
+    /// character just before it, which is what word processors do.
     fn style_at_caret(&self) -> TextStyle {
+        let start = self.selection.start.min(self.document.len());
+        let end = self.selection.end.min(self.document.len());
+        let probe = if start < end { start } else { start.saturating_sub(1) };
         let mut cursor = 0usize;
         for run in &self.document.runs {
-            let end = cursor + run.text.chars().count();
-            if self.selection.start < end {
+            let run_end = cursor + run.text.chars().count();
+            if probe < run_end {
                 return run.style.clone();
             }
-            cursor = end;
+            cursor = run_end;
         }
         self.pending_style.clone()
+    }
+
+    /// Keep the "next typed text" style in step with where the caret landed.
+    /// Without this, typing inside a bold word silently falls back to the
+    /// style that was active when the note opened.
+    fn sync_pending_style(&mut self) {
+        self.pending_style = self.style_at_caret();
+    }
+
+    /// Grow or shrink the selected text (or the next typed text) in 2 px
+    /// steps, clamped to a readable range.
+    fn bump_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let current = self.style_at_caret().font_size;
+        let next = (current + delta).clamp(9.0, 48.0);
+        if (next - current).abs() < f32::EPSILON {
+            return;
+        }
+        if self.selection.start != self.selection.end {
+            self.document.apply_style(
+                self.selection.clone(),
+                &TextStylePatch { font_size: Some(next), ..Default::default() },
+            );
+        }
+        self.pending_style.font_size = next;
+        self.schedule_persist(cx);
+        cx.notify();
     }
 
     /// Toggle a formatting flag. With a selection it changes that range; with
@@ -893,8 +966,14 @@ impl NoteView {
             return;
         }
         let cursor = cursor_position(&note_window_title(&self.id.to_string()));
-        let width = (gesture.size.0 + cursor.0 - gesture.cursor.0).max(240.0);
-        let height = (gesture.size.1 + cursor.1 - gesture.cursor.1).max(180.0);
+        let display = app_display(cx);
+        // Below roughly 300x240 the header buttons and the tool strip start
+        // to collide, so enforce that as the floor instead of letting the
+        // layout squash arbitrarily.
+        let width = (gesture.size.0 + cursor.0 - gesture.cursor.0)
+            .clamp(300.0, (display.width - 24.0).max(300.0));
+        let height = (gesture.size.1 + cursor.1 - gesture.cursor.1)
+            .clamp(240.0, (display.height - 24.0).max(240.0));
         window.resize(size(px(width), px(height)));
         window.request_animation_frame();
     }
@@ -938,39 +1017,11 @@ impl NoteView {
         cx.notify();
     }
 
-    fn toggle_expanded(&mut self, cx: &mut Context<Self>) {
-        let bounds = state_update(cx, |state, cx| {
-            let mut service = state.service.lock().expect("service");
-            let Some(mut note) = service.get_note(self.id).ok().flatten() else {
-                return None;
-            };
-            let target = if note.presentation.mode == NotePresentation::Normal {
-                note.presentation.normal_bounds = note.window.bounds;
-                note.presentation.mode = NotePresentation::Expanded;
-                note.presentation.expanded_bounds
-            } else {
-                note.presentation.mode = NotePresentation::Normal;
-                note.presentation.normal_bounds
-            };
-            note.window.bounds = target;
-            note.touch();
-            let _ = service.queue_change(&note);
-            if let Some(handle) = state.note_windows.lock().expect("windows").get(&self.id).cloned() {
-                let _ = handle.update(cx, |_, window, _| {
-                    window.resize(size(px(target.width), px(target.height)));
-                });
-            }
-            Some(target)
-        });
-        if let Some(bounds) = bounds {
-            self.expanded = !self.expanded;
-            move_window(&note_window_title(&self.id.to_string()), bounds.x, bounds.y);
-            cx.notify();
-        }
-    }
-
     fn close_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.id;
+        if self.editing_title {
+            self.commit_title(cx);
+        }
         self.persist(cx);
         // Finish the click before destroying the window; removing it inline
         // can swallow the click and leave the card on screen.
@@ -1019,10 +1070,8 @@ impl NoteView {
                 note.touch();
                 if service.queue_change(&note).is_ok() {
                     *state.save_state.lock().expect("save lock") = SaveState::Saved;
-                    self.saved = true;
                 } else {
                     *state.save_state.lock().expect("save lock") = SaveState::Failed;
-                    self.saved = false;
                 }
             }
         });
@@ -1034,7 +1083,69 @@ impl NoteView {
             self.undo.remove(0);
         }
         self.redo.clear();
-        self.saved = false;
+    }
+
+    /// Removes every stroke (and highlight) touched by the eraser. Returns
+    /// true when anything changed so persistence can be deferred to mouse-up.
+    fn erase_at(&mut self, at: DocPoint, radius: f32) -> bool {
+        let mut changed = false;
+        let mut remaining = Vec::with_capacity(self.strokes.len());
+        for stroke in &self.strokes {
+            if let Some(segments) = stroke.erase(at, radius) {
+                changed = true;
+                remaining.extend(segments);
+            } else {
+                remaining.push(stroke.clone());
+            }
+        }
+        self.strokes = remaining;
+        let before = self.highlights.len();
+        self.highlights.retain(|region| !region.rect.contains(at.x, at.y));
+        changed || self.highlights.len() != before
+    }
+
+    /// Convert a window-space pointer position into the note's document
+    /// space. The drawing canvas begins below the 44 px header and shifts up
+    /// as the note scrolls, so both offsets must be removed or every stroke
+    /// (and the eraser) lands tens of pixels away from the pointer.
+    fn content_point(&self, position: Point<Pixels>) -> DocPoint {
+        DocPoint::new(
+            f32::from(position.x),
+            (f32::from(position.y) - 44.0 + self.scroll).max(0.0),
+        )
+    }
+
+    /// Pull the latest marker/highlighter weights from settings. Changing a
+    /// width in Settings must affect strokes on already-open notes too.
+    fn sync_tool_widths(&mut self, cx: &mut Context<Self>) {
+        let (marker, highlighter, opacity) = state_update(cx, |state, _| {
+            let service = state.service.lock().expect("service");
+            let settings = service.settings();
+            (settings.marker_width, settings.highlighter_width, settings.stroke_opacity)
+        });
+        self.stroke_width = marker;
+        self.highlight_width = highlighter;
+        self.stroke_opacity = opacity;
+    }
+
+    /// Scroll range and visible text height. The wrapped-line count is an
+    /// approximation (no layout access here), which is fine for a scrollbar;
+    /// it still makes long paragraphs scrollable instead of clipping them.
+    fn scroll_metrics(&self, window: &Window) -> (f32, f32) {
+        let bounds = window.bounds();
+        let width = f32::from(bounds.size.width).max(120.0);
+        let height = f32::from(bounds.size.height).max(160.0);
+        let visible = (height - 128.0).max(60.0);
+        let font = self.style_at_caret().font_size.max(8.0);
+        let per_line = ((width - 40.0) / (font * 0.55)).max(8.0);
+        let text = self.document.plain_text();
+        let mut lines = 0.0f32;
+        for paragraph in text.split('\n') {
+            let count = paragraph.chars().count() as f32;
+            lines += (count / per_line).ceil().max(1.0);
+        }
+        let content = lines * font * 1.6 + 48.0;
+        ((content - visible).max(0.0), visible)
     }
 
     fn insert_text(&mut self, text: &str) {
@@ -1066,6 +1177,23 @@ impl NoteView {
         self.document.remove_range(start..end);
         self.selection = start..start;
         self.selection_anchor = start;
+        self.sync_pending_style();
+    }
+
+    /// Character range of the word under a caret offset, used for
+    /// double-click selection. Returns an empty range on whitespace.
+    fn word_range_at(&self, index: usize) -> Range<usize> {
+        let text = self.document.plain_text();
+        let chars: Vec<char> = text.chars().collect();
+        let mut start = index.min(chars.len());
+        let mut end = start;
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while end < chars.len() && !chars[end].is_whitespace() {
+            end += 1;
+        }
+        start..end
     }
 
     fn move_caret(&mut self, target: usize, extend: bool) {
@@ -1078,6 +1206,7 @@ impl NoteView {
             self.selection_anchor = target;
             self.selection = target..target;
         }
+        self.sync_pending_style();
     }
 
     fn vertical_caret(&self, direction: isize) -> usize {
@@ -1137,6 +1266,7 @@ impl NoteView {
         if modifiers.control && key == "a" {
             self.selection_anchor = 0;
             self.selection = 0..self.document.len();
+            self.sync_pending_style();
             cx.notify();
             return;
         }
@@ -1174,6 +1304,7 @@ impl NoteView {
             let len = self.document.len();
             self.selection = len..len;
             self.selection_anchor = len;
+            self.sync_pending_style();
             cx.notify();
             return;
         }
@@ -1276,6 +1407,9 @@ impl NoteView {
     fn start_minimize(&mut self, cx: &mut Context<Self>) {
         if self.animation.is_some() {
             return;
+        }
+        if self.editing_title {
+            self.commit_title(cx);
         }
         let from = state_update(cx, |state, _| {
             state.service.lock().expect("service lock").get_note(self.id)
@@ -1401,12 +1535,8 @@ impl Render for NoteView {
         };
         let caret_style = self.style_at_caret();
         let folder_label = self.folder_label.clone();
-        let line_count = self.document.plain_text().lines().count().max(1) as f32;
-        let visible_height = window_bounds(&note_window_title(&self.id.to_string()))
-            .map(|bounds| (bounds.height - 132.0).max(80.0))
-            .unwrap_or(160.0);
-        let max_scroll = (line_count * caret_style.font_size * 1.6 + 40.0 - visible_height).max(0.0);
-        let scroll = self.scroll.min(max_scroll);
+        let (max_scroll, visible_height) = self.scroll_metrics(window);
+        let scroll = self.scroll.clamp(0.0, max_scroll);
         let scrollbar = max_scroll > 0.0;
 
         div()
@@ -1446,8 +1576,9 @@ impl Render for NoteView {
                             .border_color(rgb(0x8A84A0))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
+                            .track_focus(&self.title_focus)
                             .id(SharedString::from(format!("title-field-{}", self.id)))
-                            .on_click(cx.listener(|view, _, window, _| view.focus_handle.focus(window)))
+                            .on_click(cx.listener(|view, _, window, _| view.title_focus.focus(window)))
                             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                                 let key = event.keystroke.key.as_str();
                                 if key == "enter" {
@@ -1455,6 +1586,7 @@ impl Render for NoteView {
                                     window.focus(&view.focus_handle);
                                 } else if key == "escape" {
                                     view.editing_title = false;
+                                    window.focus(&view.focus_handle);
                                     cx.notify();
                                 } else if key == "backspace" {
                                     view.title_buffer.pop();
@@ -1479,9 +1611,15 @@ impl Render for NoteView {
                             .px_1()
                             .hover(|style| style.bg(rgba(0x14000000)))
                             .id(SharedString::from(format!("edit-title-{}", self.id)))
-                            .on_click(cx.listener(|view, _, _, cx| {
+                            .on_click(cx.listener(|view, _, window, cx| {
                                 view.title_buffer = view.title.clone();
                                 view.editing_title = true;
+                                // The editor element does not exist until the
+                                // next paint, so focus it after the frame.
+                                let focus = view.title_focus.clone();
+                                window.defer(cx, move |window, _| {
+                                    focus.focus(window);
+                                });
                                 cx.notify();
                             }))
                             .child(self.title.clone())
@@ -1497,18 +1635,14 @@ impl Render for NoteView {
                                 !self.pinned,
                                 cx,
                                 |view, _, cx| {
+                                    if view.editing_title {
+                                        view.commit_title(cx);
+                                    }
                                     view.pinned = !view.pinned;
                                     state_update(cx, |state, _| state.toggle_pin(view.id));
                                     view.persist(cx);
                                     cx.notify();
                                 },
-                            ))
-                            .child(header_button(
-                                "expand",
-                                SharedString::from(format!("expand-{}", self.id)),
-                                !self.expanded,
-                                cx,
-                                |view, _, cx| view.toggle_expanded(cx),
                             ))
                             .child(header_button(
                                 "minus",
@@ -1536,33 +1670,71 @@ impl Render for NoteView {
                     .on_click(cx.listener(|view, _, window, _| view.focus_handle.focus(window)))
                     .on_key_down(cx.listener(|view, event, window, cx| view.handle_key(event, window, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                        // Clicking the note always finishes an in-place title edit.
+                        if view.editing_title {
+                            view.commit_title(cx);
+                        }
                         view.focus_handle.focus(window);
+                        if view.tool == Tool::Eraser {
+                            let at = view.content_point(event.position);
+                            let changed = view.erase_at(at, 14.0);
+                            view.erased_any |= changed;
+                            view.drawing = true;
+                            view.current_stroke.clear();
+                            cx.notify();
+                            return;
+                        }
                         if view.tool == Tool::Select {
                             let len = view.document.len();
                             let index = view.hover_index.min(len);
+                            if event.click_count >= 2 {
+                                let word = view.word_range_at(index);
+                                if word.start != word.end {
+                                    view.selection_anchor = word.start;
+                                    view.selection = word;
+                                    view.selecting = true;
+                                    view.sync_pending_style();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                            view.selecting = true;
                             if event.modifiers.shift {
                                 view.selection = view.selection_anchor.min(index)..view.selection_anchor.max(index);
                             } else {
                                 view.selection_anchor = index;
                                 view.selection = index..index;
                             }
-                            view.selecting = true;
+                            view.sync_pending_style();
                             cx.notify();
                             return;
                         }
+                        view.sync_tool_widths(cx);
                         view.drawing = true;
+                        view.erased_any = false;
                         view.straighten_current = false;
                         view.last_move = Some(Instant::now());
-                        view.current_stroke = vec![DocPoint::new(f32::from(event.position.x), f32::from(event.position.y))];
+                        let start = view.content_point(event.position);
+                        view.current_stroke = vec![start];
                         view.watch_straighten(cx);
                         cx.notify();
                     }))
                     .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                        if view.drawing && event.dragging() {
-                            view.current_stroke.push(DocPoint::new(f32::from(event.position.x), f32::from(event.position.y)));
-                            view.last_move = Some(Instant::now());
-                            cx.notify();
+                        if !(view.drawing && event.dragging()) {
+                            return;
                         }
+                        let at = view.content_point(event.position);
+                        // The eraser works continuously while the pointer is
+                        // held, instead of only at the point where it is released.
+                        if view.tool == Tool::Eraser {
+                            let changed = view.erase_at(at, 14.0);
+                            view.erased_any |= changed;
+                            cx.notify();
+                            return;
+                        }
+                        view.current_stroke.push(at);
+                        view.last_move = Some(Instant::now());
+                        cx.notify();
                     }))
                     .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
                         if view.selecting {
@@ -1571,6 +1743,15 @@ impl Render for NoteView {
                         }
                         if !view.drawing { return; }
                         view.drawing = false;
+                        if view.tool == Tool::Eraser {
+                            view.current_stroke.clear();
+                            if view.erased_any {
+                                view.erased_any = false;
+                                view.schedule_persist(cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
                         if view.current_stroke.len() >= 2 {
                             match view.tool {
                                 Tool::Marker | Tool::Highlighter => {
@@ -1597,31 +1778,22 @@ impl Render for NoteView {
                                     }
                                     view.strokes.push(stroke);
                                 }
-                                Tool::Eraser => {
-                                    let mut remaining: Vec<DrawingStroke> = Vec::new();
-                                    for stroke in &view.strokes {
-                                        if let Some(segments) = stroke.erase(*view.current_stroke.last().unwrap(), 8.0) {
-                                            remaining.extend(segments);
-                                        } else {
-                                            remaining.push(stroke.clone());
-                                        }
-                                    }
-                                    view.strokes = remaining;
-                                }
-                                Tool::Select => {}
+                                Tool::Eraser | Tool::Select => {}
                             }
                             view.schedule_persist(cx);
                         }
                         view.current_stroke.clear();
                         cx.notify();
                     }))
-                    .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, _, cx| {
+                    .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, window, cx| {
                         let delta = match event.delta {
                             ScrollDelta::Pixels(delta) => f32::from(delta.y),
                             ScrollDelta::Lines(point) => point.y * 24.0,
                         };
-                        view.scroll = (view.scroll - delta).max(0.0);
-                        view.persist(cx);
+                        let (max_scroll, _) = view.scroll_metrics(window);
+                        view.scroll = (view.scroll - delta).clamp(0.0, max_scroll);
+                        // Debounced: a wheel spin must not write to SQLite per tick.
+                        view.schedule_persist(cx);
                         cx.notify();
                     }))
                     .child(
@@ -1658,7 +1830,7 @@ impl Render for NoteView {
                                     }
                                 }
                                 let mut all = strokes.clone();
-                                if current.len() >= 2 {
+                                if tool != Tool::Eraser && current.len() >= 2 {
                                     let marker = tool != Tool::Highlighter;
                                     let mut stroke = DrawingStroke::new(
                                         if marker { StrokeTool::Marker } else { StrokeTool::Highlighter },
@@ -1747,6 +1919,12 @@ impl Render for NoteView {
                             .py_1()
                             .rounded_full()
                             .bg(rgb(0x24242E))
+                            .child(text_button("A-", "fmt-size-down", cx, |view, cx| {
+                                view.bump_font_size(-2.0, cx);
+                            }))
+                            .child(text_button("A+", "fmt-size-up", cx, |view, cx| {
+                                view.bump_font_size(2.0, cx);
+                            }))
                             .child(format_button("bold", "fmt-bold", caret_style.bold, false, cx, |view, cx| {
                                 view.toggle_text_style(
                                     TextStylePatch { bold: Some(true), ..Default::default() },
@@ -1806,8 +1984,7 @@ impl Render for NoteView {
                             .id(SharedString::from(format!("folder-cycle-{}", self.id)))
                             .on_click(cx.listener(|view, _, _, cx| view.cycle_folder(cx)))
                             .child(format!("Folder: {folder_label}")),
-                    )
-                    .child(if self.saved { "Saved" } else { "Saving" }),
+                    ),
             )
             .child(
                 div()
@@ -1860,6 +2037,29 @@ fn header_button(
 }
 
 /// Compact control inside the dark floating format pill.
+fn text_button(
+    label: &'static str,
+    id: &'static str,
+    cx: &mut Context<NoteView>,
+    action: impl Fn(&mut NoteView, &mut Context<NoteView>) + 'static,
+) -> impl IntoElement {
+    div()
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .hover(|style| style.bg(rgba(0x2AFFFFFF)))
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(0xFFFFFF))
+        .child(label)
+        .id(id)
+        .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
+}
+
 fn format_button(
     icon: &'static str,
     id: &'static str,
@@ -2027,7 +2227,7 @@ fn flow_char_offsets(text: &str) -> Vec<usize> {
     offsets
 }
 
-/// Builds GPUI text runs for one flow, splitting only at selection and caret
+/// Builds GPUI text runs for one flow, splitting at style, selection and caret
 /// boundaries. All styling lives inside a single `StyledText`, so hovering or
 /// formatting never adds extra flex children to the note.
 fn flow_text_runs(
@@ -2065,6 +2265,14 @@ fn flow_text_runs(
     });
 
     let mut boundaries = vec![0usize, chars];
+    // Decorators such as bold/italic/underline change the style of a span
+    // without changing the flow's layout. The run builder must still split
+    // at each span edge, otherwise the whole flow inherits the style of its
+    // first span and formatting appears to do nothing.
+    for span in &flow.spans {
+        boundaries.push(offsets.partition_point(|offset| *offset < span.range.start));
+        boundaries.push(offsets.partition_point(|offset| *offset < span.range.end));
+    }
     if let Some((start, end)) = selection {
         boundaries.push(start);
         boundaries.push(end);
@@ -2238,7 +2446,17 @@ impl Render for BasketView {
             .gap_2()
             .bg(rgb(0xFAFAF7))
             .track_focus(&self.focus_handle)
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Basket"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .id("basket-drag")
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        start_window_drag("Screen Notes Basket");
+                    })
+                    .child("Basket"),
+            )
             .children(if notes.is_empty() {
                 vec![div().text_xs().text_color(rgb(0x80868B)).child("No minimized notes").into_any_element()]
             } else {
@@ -2417,7 +2635,21 @@ impl Render for BoardView {
                     .px_4()
                     .border_b_1()
                     .border_color(rgb(0xE2E1DC))
-                    .child(div().text_base().font_weight(FontWeight::MEDIUM).child("Board"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .text_base()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .id("board-drag")
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                start_window_drag("Screen Notes Board");
+                            })
+                            .child("Board"),
+                    )
                     .child(
                         div()
                             .ml_auto()
@@ -2683,7 +2915,7 @@ impl FolderNameView {
 }
 
 impl Render for FolderNameView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -2825,7 +3057,21 @@ impl Render for SettingsView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_base().font_weight(FontWeight::MEDIUM).child("Settings"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .text_base()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .id("settings-drag")
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                start_window_drag("Screen Notes Settings");
+                            })
+                            .child("Settings"),
+                    )
                     .child(
                         div()
                             .px_3()
@@ -3041,6 +3287,7 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::{build_flows, flow_text_runs};
+    use gpui::FontWeight;
     use screen_notes_domain::{
         HeadingLevel, ListKind, NotePalette, RichTextDocument, TextRun, TextStylePatch,
     };
@@ -3121,6 +3368,27 @@ mod tests {
         let flow = &flows[0];
         let runs = flow_text_runs(flow, &(1..3), Some((2, true)));
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), flow.text.len());
+    }
+
+    #[test]
+    fn formatting_renders_without_a_live_selection() {
+        let mut document = RichTextDocument::from_plain_text("plain bold plain");
+        document.apply_style(
+            6..10,
+            &TextStylePatch { bold: Some(true), ..Default::default() },
+        );
+        let flows = build_flows(&document);
+        assert_eq!(flows.len(), 1);
+        let runs = flow_text_runs(&flows[0], &(0..0), None);
+        let bold_bytes: usize = runs
+            .iter()
+            .filter(|run| run.font.weight == FontWeight::BOLD)
+            .map(|run| run.len)
+            .sum();
+        assert_eq!(
+            bold_bytes, 4,
+            "a bold span must render bold even when it is not selected"
+        );
     }
 }
 
