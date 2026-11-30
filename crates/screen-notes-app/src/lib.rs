@@ -1774,17 +1774,24 @@ fn insertion_bar() -> impl IntoElement {
         .bg(rgb(0x25292E))
 }
 
-/// One hoverable text segment. `global_start` is its character offset in the
-/// whole document. GPUI reports hover positions as UTF-8 byte offsets, so the
-/// index is converted before it reaches the document model.
+/// One hoverable text element per document run. Selection is applied by
+/// styling ranges inside a single `StyledText`, never by creating extra flex
+/// children, so selecting text cannot reflow or move the rest of the note.
+/// `global_start` is a character offset in the document; GPUI reports hover
+/// positions as UTF-8 byte offsets, so the index is converted on the way back.
 fn interactive_segment(
     weak: &gpui::WeakEntity<NoteView>,
     id: SharedString,
     text: String,
     global_start: usize,
     style: &screen_notes_domain::TextStyle,
-    selected: bool,
+    selected: &std::ops::Range<usize>,
 ) -> impl IntoElement {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let sel_start = selected.start.saturating_sub(global_start).min(len);
+    let sel_end = selected.end.saturating_sub(global_start).min(len);
+    let has_selection = selected.start != selected.end && sel_end > sel_start;
     let font = gpui::Font {
         family: style.font_family.clone().into(),
         features: Default::default(),
@@ -1792,19 +1799,41 @@ fn interactive_segment(
         weight: if style.bold { FontWeight::BOLD } else { FontWeight::default() },
         style: if style.italic { FontStyle::Italic } else { FontStyle::Normal },
     };
-    let run = gpui::TextRun {
-        len: text.len(),
-        font,
-        color: rgb(style.color.to_gpu_rgb()).into(),
-        background_color: if selected {
-            Some(rgb(0xC9D9F0).into())
-        } else {
-            style.highlight.map(|c| rgb(c.to_gpu_rgb()).into())
-        },
-        underline: if style.underline { Some(UnderlineStyle::default()) } else { None },
-        strikethrough: if style.strikethrough { Some(StrikethroughStyle::default()) } else { None },
+    let make_run = |from: usize, to: usize, is_selected: bool| -> Option<gpui::TextRun> {
+        if from >= to {
+            return None;
+        }
+        let byte_start: usize = chars[..from].iter().map(|character| character.len_utf8()).sum();
+        let extra: usize = chars[from..to].iter().map(|character| character.len_utf8()).sum();
+        let byte_end: usize = byte_start + extra;
+        Some(gpui::TextRun {
+            len: byte_end - byte_start,
+            font: font.clone(),
+            color: rgb(style.color.to_gpu_rgb()).into(),
+            background_color: if is_selected {
+                Some(rgb(0xC9D9F0).into())
+            } else {
+                style.highlight.map(|color| rgb(color.to_gpu_rgb()).into())
+            },
+            underline: if style.underline { Some(UnderlineStyle::default()) } else { None },
+            strikethrough: if style.strikethrough { Some(StrikethroughStyle::default()) } else { None },
+        })
     };
-    let styled = StyledText::new(text.clone()).with_runs(vec![run]);
+    let mut runs = Vec::new();
+    if has_selection {
+        if let Some(run) = make_run(0, sel_start, false) {
+            runs.push(run);
+        }
+        if let Some(run) = make_run(sel_start, sel_end, true) {
+            runs.push(run);
+        }
+        if let Some(run) = make_run(sel_end, len, false) {
+            runs.push(run);
+        }
+    } else if let Some(run) = make_run(0, len, false) {
+        runs.push(run);
+    }
+    let styled = StyledText::new(text.clone()).with_runs(runs);
     let weak = weak.clone();
     InteractiveText::new(id, styled).on_hover(move |index, _, _, cx| {
         if let Some(ix) = index {
@@ -1855,52 +1884,45 @@ fn render_document(
         if !prefix.is_empty() {
             element = element.child(prefix.to_string());
         }
-        let chars: Vec<char> = run.text.chars().collect();
-        let mut boundaries: Vec<usize> = vec![0, chars.len()];
-        for boundary in [selected.start, selected.end] {
-            if boundary > start && boundary < end {
-                boundaries.push(boundary - start);
+        let caret_local = caret.and_then(|(offset, _)| {
+            if (offset >= start && offset < end) || (offset == end && run_index + 1 == run_count) {
+                Some(offset.saturating_sub(start).min(run.text.chars().count()))
+            } else {
+                None
             }
-        }
-        if let Some((offset, _)) = caret {
-            if offset >= start && offset < end {
-                let local = offset - start;
-                if local > 0 && local < chars.len() {
-                    boundaries.push(local);
-                }
-            }
-        }
-        boundaries.sort_unstable();
-        boundaries.dedup();
-        for pair in boundaries.windows(2) {
-            let from = pair[0];
-            let to = pair[1];
-            if from >= to {
-                continue;
-            }
-            let global = start + from;
-            let is_selected = selected.start != selected.end
-                && global >= selected.start
-                && global + (to - from) <= selected.end;
-            if let Some((offset, visible)) = caret {
-                if offset == global && visible {
-                    element = element.child(insertion_bar());
-                }
-            }
-            let segment: String = chars[from..to].iter().collect();
+        });
+        if let Some(local) = caret_local {
+            let chars: Vec<char> = run.text.chars().collect();
+            let before: String = chars[..local].iter().collect();
+            let after: String = chars[local..].iter().collect();
             element = element.child(interactive_segment(
                 weak,
-                SharedString::from(format!("doc-{run_index}-{from}")),
-                segment,
-                global,
+                SharedString::from(format!("doc-{run_index}-before")),
+                before,
+                start,
                 &run.style,
-                is_selected,
+                selected,
             ));
-        }
-        if let Some((offset, visible)) = caret {
-            if offset == end && run_index + 1 == run_count && visible {
+            if caret.map(|(_, visible)| visible).unwrap_or(false) {
                 element = element.child(insertion_bar());
             }
+            element = element.child(interactive_segment(
+                weak,
+                SharedString::from(format!("doc-{run_index}-after")),
+                after,
+                start + local,
+                &run.style,
+                selected,
+            ));
+        } else {
+            element = element.child(interactive_segment(
+                weak,
+                SharedString::from(format!("doc-{run_index}")),
+                run.text.clone(),
+                start,
+                &run.style,
+                selected,
+            ));
         }
         elements.push(element.into_any_element());
     }
