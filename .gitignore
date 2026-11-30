@@ -1,4 +1,7 @@
 /target
+# Local production build dropped in the repo root.
+/Screen Notes.exe
+*.pdb
 *.swp
 *.swo
 .idea/
