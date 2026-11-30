@@ -8,6 +8,12 @@ license = "MIT"
 [workspace]
 members = ["crates/*"]
 
+[features]
+default = []
+# Opt back into the Win32 console for diagnostic builds:
+#   cargo run --features console
+console = []
+
 [dependencies]
 anyhow = "1"
 gpui = "=0.2.2"
