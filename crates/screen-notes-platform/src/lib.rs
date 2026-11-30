@@ -106,6 +106,43 @@ pub fn move_window(_title: &str, _x: f32, _y: f32) -> bool {
     false
 }
 
+/// Moves and resizes a native window in one `SetWindowPos` call. Doing both
+/// together avoids the one-frame gap you get from a separate resize + move,
+/// which is visible as a judder while the dock expands or a note animates.
+#[cfg(target_os = "windows")]
+pub fn resize_and_move_window(title: &str, x: f32, y: f32, width: f32, height: f32) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+
+    let wide = HSTRING::from(title);
+    let handle: HWND = unsafe { FindWindowW(None, &wide) }.unwrap_or_default();
+    if handle.0.is_null() {
+        return false;
+    }
+    let scale = (unsafe { GetDpiForWindow(handle) } as f32 / 96.0).max(1.0);
+    unsafe {
+        SetWindowPos(
+            handle,
+            None,
+            (x * scale).round() as i32,
+            (y * scale).round() as i32,
+            (width * scale).round() as i32,
+            (height * scale).round() as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn resize_and_move_window(_title: &str, _x: f32, _y: f32, _width: f32, _height: f32) -> bool {
+    false
+}
+
 /// Begin a native window drag from a custom title-bar element. `x`/`y` are
 /// logical GPUI coordinates; Windows needs physical pixels.
 #[cfg(target_os = "windows")]

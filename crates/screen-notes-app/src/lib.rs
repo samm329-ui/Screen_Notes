@@ -19,12 +19,11 @@ use screen_notes_domain::{
 };
 use screen_notes_platform::{
     cursor_position, dock_bounds_for, left_button_down, move_window, note_window_title,
-    place_new_note, set_always_on_top, start_window_drag, window_bounds,
+    place_new_note, resize_and_move_window, set_always_on_top, start_window_drag, window_bounds,
 };
 use screen_notes_services::ScreenNotesService;
 use screen_notes_storage::{Database, SaveState};
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -528,19 +527,27 @@ impl DockView {
     }
 
     fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        let target = if expanded { 1.0 } else { 0.0 };
+        // Repeated hover events must not restart an in-flight transition:
+        // that is what makes the dock look like it is stuttering.
+        if (self.expand_target - target).abs() < f32::EPSILON {
+            return;
+        }
         self.expand_from = self.expand_progress;
-        self.expand_target = if expanded { 1.0 } else { 0.0 };
+        self.expand_target = target;
         self.expand_start = Some(Instant::now());
         cx.notify();
     }
 
     /// Eases the native dock width between compact and labelled states.
+    /// Smoothstep has zero velocity at both ends, so expanding and collapsing
+    /// read as one continuous motion instead of a snap followed by a drift.
     fn advance_expansion(&mut self, window: &mut Window, cx: &mut App) {
         let Some(start) = self.expand_start else {
             return;
         };
-        let t = (start.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
+        let t = (start.elapsed().as_secs_f32() / 0.30).clamp(0.0, 1.0);
+        let eased = t * t * (3.0 - 2.0 * t);
         self.expand_progress = self.expand_from + (self.expand_target - self.expand_from) * eased;
         let width = 64.0 + 92.0 * self.expand_progress;
         let display = app_display(cx);
@@ -552,11 +559,20 @@ impl DockView {
             DockCorner::BottomRight => (display.width - width - self.offset, display.height - height - self.offset),
             DockCorner::RightCenter => (display.width - width - self.offset, (display.height - height) / 2.0),
         };
-        window.resize(size(px(width), px(height)));
-        move_window(screen_notes_platform::dock_window_title(), x, y);
+        // One atomic SetWindowPos instead of a resize followed by a move:
+        // GPUI's resize is asynchronous, so the two could land in either
+        // order and the dock visibly juddered between frames.
+        resize_and_move_window(
+            screen_notes_platform::dock_window_title(),
+            x,
+            y,
+            width,
+            height,
+        );
         if t < 1.0 {
             window.request_animation_frame();
         } else {
+            self.expand_progress = self.expand_target;
             self.expand_start = None;
         }
     }
@@ -1835,23 +1851,6 @@ fn format_button(
             svg()
                 .path(icons::icon_path(
                     icon,
-                    if accent { "accent" } else { "light" },
-                ))
-                .w(px(15.0))
-                .h(px(15.0))
-                .text_color(rgb(if accent { 0xFFC947 } else { 0xFFFFFF })),
-        )
-        .id(id)
-        .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
-}
-
-fn insertion_bar() -> impl IntoElement {
-    div()
-        .w(px(2.0))
-        .h(px(17.0))
-        .mx(px(1.0))
-        .rounded(px(1.0))
-        .flex_shrink_0()
         .bg(rgb(0x25292E))
 }
 
@@ -2156,6 +2155,23 @@ fn render_document(
                 .child(interactive)
                 .into_any_element(),
         );
+    }
+    div().w_full().children(elements)
+}
+            run.text.clone(),
+            start,
+            &run.style,
+            selected,
+            run_caret,
+        ));
+        elements.push(element.into_any_element());
+    }
+    if document.runs.is_empty() {
+        if let Some((_, visible)) = caret {
+            if visible {
+                elements.push(div().flex().items_center().child(insertion_bar()).into_any_element());
+            }
+        }
     }
     div().w_full().children(elements)
 }
@@ -2971,23 +2987,6 @@ pub fn run() -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let database = Database::open(&path)?;
-    let service = ScreenNotesService::new(database)?;
-
-    Application::new().with_assets(icons::IconAssets).run(|cx| {
-        let state = cx.new(|_| AppState::new(service));
-        cx.set_global(AppGlobal(state));
-
-        state_update(cx, |state, cx| {
-            state.open_dock(cx);
-            let display = app_display(cx);
-            let notes = state.service.lock().expect("service").open_notes().unwrap_or_default();
-            for note in notes {
-                let mut note = note;
-                note.window.bounds = note.window.restore_for_display(&display);
-                state.open_note(note, cx);
-            }
-        });
-    });
     Ok(())
 }
 
@@ -3075,5 +3074,22 @@ mod tests {
         let runs = flow_text_runs(flow, &(1..3), Some((2, true)));
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), flow.text.len());
     }
+}
+
+        let state = cx.new(|_| AppState::new(service));
+        cx.set_global(AppGlobal(state));
+
+        state_update(cx, |state, cx| {
+            state.open_dock(cx);
+            let display = app_display(cx);
+            let notes = state.service.lock().expect("service").open_notes().unwrap_or_default();
+            for note in notes {
+                let mut note = note;
+                note.window.bounds = note.window.restore_for_display(&display);
+                state.open_note(note, cx);
+            }
+        });
+    });
+    Ok(())
 }
 
