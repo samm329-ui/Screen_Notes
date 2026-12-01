@@ -37,7 +37,17 @@ unsafe fn nsstring(value: id) -> Option<String> {
     )
 }
 
+unsafe fn on_main_thread() -> bool {
+    // AppKit may only be touched from the main thread. `cargo test` runs on
+    // worker threads, where a window lookup must fail rather than trap.
+    let flag: cocoa::base::BOOL = msg_send![class!(NSThread), isMainThread];
+    flag != NO
+}
+
 unsafe fn window_for(title: &str) -> Option<id> {
+    if !on_main_thread() {
+        return None;
+    }
     let app = NSApplication::sharedApplication(nil);
     if app == nil {
         return None;
