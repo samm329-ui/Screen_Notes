@@ -48,14 +48,16 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          body=$(grep -E '^error|^  -->|^warning: unused' check.log | tail -n 40)
-          [ -z "$body" ] && body=$(tail -n 40 check.log)
+          set +e
+          body=$(grep -E -A4 '^error(\[|:)' check.log | head -n 80)
+          [ -z "$body" ] && body=$(tail -n 60 check.log)
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           echo "$body" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           body=${body//'%'/'%25'}
           body=${body//$'\n'/'%0A'}
           echo "::error::$body"
+          exit 0
 
   macos:
     name: macOS arm64
@@ -81,11 +83,13 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          body=$(grep -E '^error|^  -->|^warning: unused' check.log | tail -n 40)
-          [ -z "$body" ] && body=$(tail -n 40 check.log)
+          set +e
+          body=$(grep -E -A4 '^error(\[|:)' check.log | head -n 80)
+          [ -z "$body" ] && body=$(tail -n 60 check.log)
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           echo "$body" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           body=${body//'%'/'%25'}
           body=${body//$'\n'/'%0A'}
           echo "::error::$body"
+          exit 0
