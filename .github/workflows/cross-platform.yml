@@ -39,11 +39,27 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check
-        run: cargo check --workspace --locked
+        id: check
+        run: |
+          set -o pipefail
+          cargo check --workspace --locked 2>&1 | tee check.log
+
+      - name: Report failure
+        if: failure()
+        shell: bash
+        run: |
+          body=$(grep -E '^error|^  -->|^warning: unused' check.log | tail -n 40)
+          [ -z "$body" ] && body=$(tail -n 40 check.log)
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          body=${body//'%'/'%25'}
+          body=${body//$'\n'/'%0A'}
+          echo "::error::$body"
 
   macos:
     name: macOS arm64
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -56,4 +72,20 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check
-        run: cargo check --workspace --locked
+        id: check
+        run: |
+          set -o pipefail
+          cargo check --workspace --locked 2>&1 | tee check.log
+
+      - name: Report failure
+        if: failure()
+        shell: bash
+        run: |
+          body=$(grep -E '^error|^  -->|^warning: unused' check.log | tail -n 40)
+          [ -z "$body" ] && body=$(tail -n 40 check.log)
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          body=${body//'%'/'%25'}
+          body=${body//$'\n'/'%0A'}
+          echo "::error::$body"
