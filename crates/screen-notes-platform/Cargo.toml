@@ -15,7 +15,7 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gd
 # still references `libc::ENOATTR`, which libc dropped for Linux in 0.2.190.
 # Drop this pin once GPUI ships a newer xattr.
 libc = "=0.2.189"
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.13", default-features = false, features = ["randr"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Same versions GPUI already builds against, so nothing extra is compiled.

@@ -76,9 +76,17 @@ impl X11 {
         Ok(state)
     }
 
+    /// GPUI resolves the scale factor from three sources in this order, and
+    /// window geometry only matches `window.bounds()` if we pick the same one:
+    /// the `GPUI_X11_SCALE_FACTOR` override, `Xft.dpi`, then the physical size
+    /// of the primary monitor.
     fn resolve_scale(&self) -> f32 {
         if let Ok(raw) = std::env::var("GPUI_X11_SCALE_FACTOR") {
-            if let Ok(scale) = raw.trim().parse::<f32>() {
+            let raw = raw.trim().to_ascii_lowercase();
+            if raw == "randr" {
+                return self.randr_scale().unwrap_or(1.0);
+            }
+            if let Ok(scale) = raw.parse::<f32>() {
                 if scale > 0.0 && scale.is_finite() {
                     return scale;
                 }
@@ -87,7 +95,40 @@ impl X11 {
         if let Some(dpi) = self.xft_dpi() {
             return dpi / 96.0;
         }
-        1.0
+        self.randr_scale().unwrap_or(1.0)
+    }
+
+    /// RandR 1.5 monitor geometry, used only when nothing else names a scale.
+    /// Returns the primary monitor's factor, or the first usable monitor's.
+    fn randr_scale(&self) -> Option<f32> {
+        use x11rb::protocol::randr::ConnectionExt as _;
+        let version = self.conn.randr_query_version(1, 6).ok()?.reply().ok()?;
+        if version.major_version < 1 || (version.major_version == 1 && version.minor_version < 5) {
+            return None;
+        }
+        let monitors = self
+            .conn
+            .randr_get_monitors(self.root, true)
+            .ok()?
+            .reply()
+            .ok()?;
+        let mut fallback = None;
+        for monitor in monitors.monitors {
+            if monitor.width_in_millimeters == 0 || monitor.height_in_millimeters == 0 {
+                continue;
+            }
+            let scale = monitor_scale(
+                monitor.width as u32,
+                monitor.height as u32,
+                monitor.width_in_millimeters as u64,
+                monitor.height_in_millimeters as u64,
+            );
+            if monitor.primary {
+                return Some(scale);
+            }
+            fallback.get_or_insert(scale);
+        }
+        fallback
     }
 
     fn xft_dpi(&self) -> Option<f32> {
@@ -244,6 +285,27 @@ impl X11 {
 
 fn intern(conn: &RustConnection, name: &str) -> Result<Atom, Box<dyn std::error::Error>> {
     Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
+}
+
+/// Logical scale implied by a monitor's pixel and millimetre size. GPUI
+/// quantizes that ratio to 1/12 steps and clamps it, so the same formula is
+/// repeated here rather than inventing a nicer value.
+fn monitor_scale(width_px: u32, height_px: u32, width_mm: u64, height_mm: u64) -> f32 {
+    const MM_PER_INCH: f64 = 25.4;
+    const BASE_DPI: f64 = 96.0;
+    const QUANTIZE_STEP: f64 = 12.0;
+    const MAX_SCALE: f64 = 20.0;
+
+    let pixels_per_mm = ((width_px as f64 * height_px as f64) / (width_mm as f64 * height_mm as f64))
+        .sqrt();
+    let factor =
+        ((pixels_per_mm * (QUANTIZE_STEP * MM_PER_INCH / BASE_DPI)).round() / QUANTIZE_STEP)
+            .max(1.0);
+    if factor <= MAX_SCALE {
+        factor as f32
+    } else {
+        1.0
+    }
 }
 
 /// Primary display geometry in logical pixels.
