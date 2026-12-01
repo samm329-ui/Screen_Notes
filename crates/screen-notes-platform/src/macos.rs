@@ -234,17 +234,29 @@ pub fn window_bounds(title: &str) -> Option<WindowRect> {
     }
 }
 
-/// Pointer position in the top-left logical space shared with window bounds.
-pub fn cursor_position(_title: &str) -> (f32, f32) {
+/// Pointer position in the same top-left space as `window_bounds`, measured
+/// against the window's own screen so a drag stays accurate on a secondary
+/// display. `NSEvent.mouseLocation` is global, with a bottom-left origin.
+pub fn cursor_position(title: &str) -> (f32, f32) {
     unsafe {
         let point: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-        let screen: id = msg_send![class!(NSScreen), mainScreen];
-        let height = if screen == nil {
-            0.0
-        } else {
-            NSScreen::frame(screen).size.height
+        let screen = window_for(title)
+            .and_then(|window| screen_frame_for(window))
+            .or_else(|| {
+                let main: id = msg_send![class!(NSScreen), mainScreen];
+                if main == nil {
+                    None
+                } else {
+                    Some(NSScreen::frame(main))
+                }
+            });
+        let Some(screen) = screen else {
+            return (0.0, 0.0);
         };
-        (point.x as f32, (height - point.y) as f32)
+        (
+            (point.x - screen.origin.x) as f32,
+            (screen.size.height + screen.origin.y - point.y) as f32,
+        )
     }
 }
 
