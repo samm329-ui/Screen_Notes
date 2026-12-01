@@ -218,13 +218,27 @@ impl X11 {
         sent && self.flush()
     }
 
+    /// EWMH `_NET_WM_MOVERESIZE` payload:
+    /// `[x_root, y_root, direction, button, source]`. The coordinates are the
+    /// pointer position where the gesture began, not the window, and the source
+    /// is 1 for a normal application request.
     fn wm_moveresize(&mut self, window: Window, direction: u32) -> bool {
-        // data = [root, direction, button, source, 0]; source 1 = application.
-        self.client_message(
-            window,
-            self.atoms.net_wm_moveresize,
-            [self.root, direction, 1, 1, 0],
-        )
+        let pointer = self
+            .conn
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok());
+        let Some(pointer) = pointer else {
+            return false;
+        };
+        let data = [
+            pointer.root_x as u32,
+            pointer.root_y as u32,
+            direction,
+            1, // left mouse button
+            1, // source: application
+        ];
+        self.client_message(window, self.atoms.net_wm_moveresize, data)
     }
 }
 
