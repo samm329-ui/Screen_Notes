@@ -12,6 +12,7 @@ A compact, native Windows sticky-notes workspace built in Rust with GPUI. Notes 
 ![SQLite](https://img.shields.io/badge/storage-SQLite-003B57)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Status](https://img.shields.io/badge/status-experimental-yellow)
+[![Latest release](https://img.shields.io/github/v/release/samm329-ui/Screen_Notes)](https://github.com/samm329-ui/Screen_Notes/releases/latest)
 
 ![Screen Notes running over a GitHub repository page: a yellow note titled About and a lilac note both float above the browser, with the compact dock on the right edge of the desktop](docs/images/overview.png)
 
@@ -77,7 +78,7 @@ Dependencies point strictly inward: `app -> services -> domain`, `services -> st
 
 ## Installation
 
-Prebuilt Windows builds are attached to every GitHub Release. Download `Screen-Notes-Windows-x64.exe`, verify it against the attached `SHA256SUMS.txt`, and run it. There is no installer; the file is the application. Windows SmartScreen warns about unsigned executables, so expect **More info → Run anyway**.
+Prebuilt Windows builds are attached to a [GitHub Release](https://github.com/samm329-ui/Screen_Notes/releases/latest). Download `Screen-Notes-Windows-x64.exe`, verify it against the attached `SHA256SUMS.txt`, and run it. There is no installer; the file is the application. Windows SmartScreen warns about unsigned executables, so expect **More info → Run anyway**.
 
 Build from source instead:
 
