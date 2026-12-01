@@ -19,7 +19,7 @@ cargo test --workspace
 cargo run
 ```
 
-You need a stable Rust toolchain and Windows 10 or 11. No external database server is required.
+You need a stable Rust toolchain and Windows 10 or 11, Linux with an X11 session, or macOS 11 or newer. No external database server is required. Building on Linux also needs GPUI's X11, Wayland, font and Vulkan development packages; the full command is in the README.
 
 ## Where to make changes
 
@@ -29,7 +29,7 @@ You need a stable Rust toolchain and Windows 10 or 11. No external database serv
 | SQLite schema, migrations, repositories | `crates/screen-notes-storage` |
 | Use cases, permissions, save queue | `crates/screen-notes-services` |
 | Animation state machines | `crates/screen-notes-animation` |
-| Win32 window and display adapters | `crates/screen-notes-platform` |
+| Per-OS window and display adapters (Win32, X11, Cocoa) | `crates/screen-notes-platform` |
 | GPUI windows and views | `crates/screen-notes-app` |
 | Design and QA documentation | `docs/` |
 
@@ -63,7 +63,7 @@ docs: clarify reduced-motion behaviour
 
 ## Reporting bugs
 
-Open an issue using the bug report template. Include the steps to reproduce, expected and actual behaviour, your Windows version, Rust version, and any relevant log output. Include screenshots only when they add real evidence.
+Open an issue using the bug report template. Include the steps to reproduce, expected and actual behaviour, your OS and version (and whether Linux is running X11 or Wayland), Rust version, and any relevant log output. Include screenshots only when they add real evidence.
 
 ## Code of conduct
 
