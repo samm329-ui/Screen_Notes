@@ -4735,9 +4735,12 @@ dependencies = [
 name = "screen-notes-platform"
 version = "0.1.0"
 dependencies = [
+ "cocoa 0.26.0",
  "libc",
+ "objc",
  "screen-notes-domain",
  "windows 0.61.3",
+ "x11rb",
 ]
 
 [[package]]

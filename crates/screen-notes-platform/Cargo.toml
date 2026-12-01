@@ -2,7 +2,7 @@
 name = "screen-notes-platform"
 version = "0.1.0"
 edition = "2021"
-description = "Windows native window and display adapter for Screen Notes"
+description = "Native window, display, pointer and clipboard adapter for Screen Notes"
 
 [dependencies]
 screen-notes-domain = { path = "../screen-notes-domain" }
@@ -10,8 +10,14 @@ screen-notes-domain = { path = "../screen-notes-domain" }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
 # Pinned, not used directly: `xattr 0.2.3` (pulled in by GPUI's zed-async-tar)
 # still references `libc::ENOATTR`, which libc dropped for Linux in 0.2.190.
 # Drop this pin once GPUI ships a newer xattr.
-[target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.189"
+x11rb = { version = "0.13", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same versions GPUI already builds against, so nothing extra is compiled.
+cocoa = "=0.26.0"
+objc = "0.2"
