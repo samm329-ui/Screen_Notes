@@ -26,7 +26,7 @@ What actually happened.
 
 ## Environment
 
-- Windows version:
+- OS and version (for Linux, whether the session is X11 or Wayland):
 - Rust version (`rustc --version`):
 - Screen Notes commit or version:
 

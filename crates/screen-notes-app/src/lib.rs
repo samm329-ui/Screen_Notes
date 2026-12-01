@@ -79,6 +79,20 @@ fn key_char_for(event: &KeyDownEvent) -> Option<String> {
     }
 }
 
+/// The modifier used for shortcuts: Ctrl on Windows and Linux, Command on
+/// macOS. GPUI reports the two as separate flags, and users on each platform
+/// expect the one their OS uses.
+fn command_modifier(modifiers: &Modifiers) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        modifiers.platform
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        modifiers.control
+    }
+}
+
 /// Applies native window geometry from a queued foreground task instead of
 /// inside `render`. `SetWindowPos` sends `WM_SIZE`/`WM_MOVE` synchronously, and
 /// GPUI's Windows backend answers them by calling back into `App` to publish
@@ -218,6 +232,7 @@ impl AppState {
         }) {
             Ok(handle) => {
                 self.note_windows.lock().expect("windows lock").insert(id, handle);
+                screen_notes_platform::make_card_window(&title);
             }
             Err(error) => eprintln!("open note window failed: {error}"),
         }
@@ -330,6 +345,7 @@ impl AppState {
         match cx.open_window(options, move |_, cx| cx.new(|_| DockView::new(corner, offset))) {
             Ok(handle) => {
                 *self.dock.lock().expect("dock lock") = Some(handle);
+                screen_notes_platform::make_card_window(screen_notes_platform::dock_window_title());
                 set_always_on_top(screen_notes_platform::dock_window_title(), true);
             }
             Err(error) => eprintln!("open dock failed: {error}"),
@@ -374,7 +390,10 @@ impl AppState {
             .basket_notes()
             .unwrap_or_default();
         match cx.open_window(options, move |_, cx| cx.new(|cx| BasketView::new(notes, cx))) {
-            Ok(handle) => *self.basket.lock().expect("basket lock") = Some(handle),
+            Ok(handle) => {
+                *self.basket.lock().expect("basket lock") = Some(handle);
+                screen_notes_platform::make_card_window("Screen Notes Basket");
+            }
             Err(error) => eprintln!("open basket failed: {error}"),
         }
     }
@@ -399,7 +418,10 @@ impl AppState {
             )
         };
         match cx.open_window(options, move |_, cx| cx.new(|cx| BoardView::new(notes, folders, cx))) {
-            Ok(handle) => *self.board.lock().expect("board lock") = Some(handle),
+            Ok(handle) => {
+                *self.board.lock().expect("board lock") = Some(handle);
+                screen_notes_platform::make_card_window("Screen Notes Board");
+            }
             Err(error) => eprintln!("open board failed: {error}"),
         }
     }
@@ -418,7 +440,10 @@ impl AppState {
         );
         let settings = self.settings_copy();
         match cx.open_window(options, move |_, cx| cx.new(|_| SettingsView::new(settings))) {
-            Ok(handle) => *self.settings.lock().expect("settings lock") = Some(handle),
+            Ok(handle) => {
+                *self.settings.lock().expect("settings lock") = Some(handle);
+                screen_notes_platform::make_card_window("Screen Notes Settings");
+            }
             Err(error) => eprintln!("open settings failed: {error}"),
         }
     }
@@ -433,7 +458,10 @@ impl AppState {
             true,
         );
         match cx.open_window(options, |_, cx| cx.new(|cx| FolderNameView::new(cx))) {
-            Ok(handle) => *self.folder_dialog.lock().expect("folder dialog") = Some(handle),
+            Ok(handle) => {
+                *self.folder_dialog.lock().expect("folder dialog") = Some(handle);
+                screen_notes_platform::make_card_window("Screen Notes New Folder");
+            }
             Err(error) => eprintln!("open folder dialog failed: {error}"),
         }
     }
@@ -448,7 +476,10 @@ impl AppState {
             true,
         );
         match cx.open_window(options, move |_, cx| cx.new(|cx| FolderNameView::for_folder(folder, cx))) {
-            Ok(handle) => *self.folder_dialog.lock().expect("folder dialog") = Some(handle),
+            Ok(handle) => {
+                *self.folder_dialog.lock().expect("folder dialog") = Some(handle);
+                screen_notes_platform::make_card_window("Screen Notes Rename Folder");
+            }
             Err(error) => eprintln!("open rename folder dialog failed: {error}"),
         }
     }
@@ -1508,21 +1539,21 @@ impl NoteView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
 
-        if modifiers.control && key == "a" {
+        if command_modifier(&modifiers) && key == "a" {
             self.selection_anchor = 0;
             self.selection = 0..self.document.len();
             self.sync_pending_style();
             cx.notify();
             return;
         }
-        if modifiers.control && key == "c" {
+        if command_modifier(&modifiers) && key == "c" {
             let selected = self.selected_text();
             if !selected.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
             }
             return;
         }
-        if modifiers.control && key.eq_ignore_ascii_case("v") {
+        if command_modifier(&modifiers) && key.eq_ignore_ascii_case("v") {
             let text = cx
                 .read_from_clipboard()
                 .and_then(|item| item.text())
@@ -1534,7 +1565,7 @@ impl NoteView {
             }
             return;
         }
-        if modifiers.control && key == "z" {
+        if command_modifier(&modifiers) && key == "z" {
             if modifiers.shift {
                 if let Some(doc) = self.redo.pop() {
                     self.undo.push(self.document.clone());
@@ -1553,7 +1584,7 @@ impl NoteView {
             cx.notify();
             return;
         }
-        if modifiers.control && key == "h" {
+        if command_modifier(&modifiers) && key == "h" {
             self.toggle_text_style(
                 TextStylePatch {
                     highlight: Some(Some(NotePalette::HIGHLIGHT)),
@@ -1563,7 +1594,7 @@ impl NoteView {
             );
             return;
         }
-        if modifiers.control && matches!(key, "b" | "i" | "u") {
+        if command_modifier(&modifiers) && matches!(key, "b" | "i" | "u") {
             let patch = match key {
                 "b" => TextStylePatch { bold: Some(true), ..Default::default() },
                 "i" => TextStylePatch { italic: Some(true), ..Default::default() },
@@ -1576,7 +1607,7 @@ impl NoteView {
             "backspace" => self.delete_selection(true),
             "delete" => self.delete_selection(false),
             "left" => {
-                if modifiers.control {
+                if command_modifier(&modifiers) {
                     let target = self.word_boundary(-1);
                     self.move_caret(target, modifiers.shift);
                 } else {
@@ -1585,7 +1616,7 @@ impl NoteView {
                 }
             }
             "right" => {
-                if modifiers.control {
+                if command_modifier(&modifiers) {
                     let target = self.word_boundary(1);
                     self.move_caret(target, modifiers.shift);
                 } else {
@@ -1614,7 +1645,7 @@ impl NoteView {
             "space" => self.insert_text(" "),
             _ => {
                 if let Some(character) = event.keystroke.key_char.clone() {
-                    if !modifiers.control && !modifiers.alt {
+                    if !command_modifier(&modifiers) && !modifiers.alt {
                         self.insert_text(&character);
                     }
                 }
@@ -2889,8 +2920,12 @@ impl Render for BasketView {
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .id("basket-drag")
-                    .on_mouse_down(MouseButton::Left, |_, _, _| {
-                        start_window_drag("Screen Notes Basket");
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        if !start_window_drag("Screen Notes Basket") {
+                            // X11 and macOS can hand the move to the window manager
+                            // or AppKit through GPUI directly.
+                            window.start_window_move();
+                        }
                     })
                     .child("Basket"),
             )
@@ -3082,8 +3117,12 @@ impl Render for BoardView {
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
                             .id("board-drag")
-                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                start_window_drag("Screen Notes Board");
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                if !start_window_drag("Screen Notes Board") {
+                                    // X11 and macOS can hand the move to the window manager
+                                    // or AppKit through GPUI directly.
+                                    window.start_window_move();
+                                }
                             })
                             .child("Board"),
                     )
@@ -3105,7 +3144,7 @@ impl Render for BoardView {
                                     view.query.pop();
                                 } else if key == "escape" {
                                     view.query.clear();
-                                } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                                } else if !command_modifier(&event.keystroke.modifiers) && !event.keystroke.modifiers.alt {
                                     if let Some(ch) = event.keystroke.key_char.clone() {
                                         view.query.push_str(&ch);
                                     }
@@ -3390,7 +3429,7 @@ impl Render for FolderNameView {
                         } else if key == "escape" {
                             view.close(window, cx);
                             return;
-                        } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                        } else if !command_modifier(&event.keystroke.modifiers) && !event.keystroke.modifiers.alt {
                             if let Some(ch) = event.keystroke.key_char.clone() {
                                 view.name.push_str(&ch);
                             }
@@ -3504,8 +3543,12 @@ impl Render for SettingsView {
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
                             .id("settings-drag")
-                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                start_window_drag("Screen Notes Settings");
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                if !start_window_drag("Screen Notes Settings") {
+                                    // X11 and macOS can hand the move to the window manager
+                                    // or AppKit through GPUI directly.
+                                    window.start_window_move();
+                                }
                             })
                             .child("Settings"),
                     )
@@ -3687,11 +3730,36 @@ impl Render for SettingsView {
 // Bootstrap
 // ---------------------------------------------------------------------------
 
+/// Per-user application data directory for the platform. Notes are local
+/// files, so the location follows each OS's convention.
+#[cfg(target_os = "windows")]
+fn data_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+}
+
+#[cfg(target_os = "macos")]
+fn data_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+    })
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn data_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".local").join("share"))
+        })
+}
+
 fn database_path() -> std::path::PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        std::path::PathBuf::from(appdata).join("Screen Notes").join("screen-notes.db")
-    } else {
-        std::path::PathBuf::from("screen-notes.db")
+    match data_root() {
+        Some(root) => root.join("Screen Notes").join("screen-notes.db"),
+        None => std::path::PathBuf::from("screen-notes.db"),
     }
 }
 

@@ -2,12 +2,12 @@ name: Release
 
 # Cutting a release: push a version tag.
 #
-#   git tag v0.1.0
-#   git push origin v0.1.0
+#   git tag v0.2.0
+#   git push origin v0.2.0
 #
-# The Windows job below builds and tests the exact commit the tag points at,
-# and only a tag run publishes a GitHub Release. Use "Run workflow" to build
-# a downloadable artifact without creating a release.
+# Every job below tests and builds the exact commit the tag points at, and only
+# a tag run publishes a GitHub Release. Use "Run workflow" to build downloadable
+# artifacts without creating a release.
 
 on:
   push:
@@ -62,40 +62,186 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
-  # Linux and macOS are not built yet. The app still drives windows through
-  # Win32 by title, so those platforms need a native backend first. When that
-  # lands, add jobs like the one below and list their files in `publish`.
-  #
-  # linux:
-  #   name: Linux x64 (X11)
-  #   runs-on: ubuntu-22.04
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - name: Native dependencies
-  #       run: |
-  #         sudo apt-get update
-  #         sudo apt-get install -y --no-install-recommends \
-  #           libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  #           libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev \
-  #           libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
-  #     - uses: dtolnay/rust-toolchain@stable
-  #     - uses: Swatinem/rust-cache@v2
-  #     - run: cargo build --release --locked
-  #
-  # macOS needs a macOS runner (no cross-compiling) and an .app bundle, not a
-  # bare binary. See docs/RELEASING.md.
+  linux:
+    name: Linux x64 (X11)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev libegl1-mesa-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          set -eu
+          name=Screen-Notes-Linux-x64
+          mkdir -p "dist/$name"
+          cp target/release/screen-notes "dist/$name/screen-notes"
+          strip "dist/$name/screen-notes"
+          cp assets/logo.png "dist/$name/screen-notes.png"
+          cat > "dist/$name/screen-notes.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Screen Notes
+          Comment=Floating sticky notes workspace
+          Exec=screen-notes
+          Icon=screen-notes
+          Terminal=false
+          Categories=Utility;
+          DESKTOP
+          cat > "dist/$name/README.txt" <<'README'
+          Screen Notes for Linux
+          ======================
+
+          Run it:
+              ./screen-notes
+
+          Notes are stored in $XDG_DATA_HOME/Screen Notes/screen-notes.db
+          (usually ~/.local/share/Screen Notes/screen-notes.db).
+
+          Requirements
+          ------------
+          - An X11 desktop session. Wayland forbids applications from placing
+            their own windows, so notes and the dock cannot be positioned there.
+          - Runtime libraries, on Debian/Ubuntu:
+              sudo apt install libx11-xcb1 libxcb1 libxcb-randr0 \
+                libxcb-shape0 libxcb-xfixes0 libxkbcommon-x11-0 \
+                libwayland-client0 libvulkan1 libfontconfig1 libfreetype6
+
+          To add it to your application menu, copy screen-notes.desktop to
+          ~/.local/share/applications/ and screen-notes.png to
+          ~/.local/share/icons/.
+          README
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          ( cd dist && sha256sum "$name.tar.gz" > SHA256SUMS.txt )
+          ls -l dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Screen-Notes-Linux-x64
+          path: |
+            dist/Screen-Notes-Linux-x64.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build release
+        run: |
+          set -eu
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Package
+        run: |
+          set -eu
+          app="Screen Notes.app"
+          rm -rf "$app" dist icon.iconset
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/screen-notes \
+            target/x86_64-apple-darwin/release/screen-notes \
+            -output "$app/Contents/MacOS/screen-notes"
+
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Screen Notes</string>
+            <key>CFBundleDisplayName</key><string>Screen Notes</string>
+            <key>CFBundleIdentifier</key><string>com.samm329.screen-notes</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleExecutable</key><string>screen-notes</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSPrincipalClass</key><string>NSApplication</string>
+          </dict>
+          </plist>
+          PLIST
+
+          mkdir -p icon.iconset
+          for base in 16 32 128 256 512; do
+            sips -z "$base" "$base" assets/logo.png --out "icon.iconset/icon_${base}x${base}.png" >/dev/null
+            sips -z "$((base * 2))" "$((base * 2))" assets/logo.png --out "icon.iconset/icon_${base}x${base}@2x.png" >/dev/null
+          done
+          iconutil -c icns icon.iconset -o "$app/Contents/Resources/icon.icns"
+
+          ditto -c -k --keepParent "$app" "dist/Screen-Notes-macOS-universal.zip"
+          ( cd dist && shasum -a 256 "Screen-Notes-macOS-universal.zip" > SHA256SUMS.txt )
+          ls -l dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Screen-Notes-macOS-universal
+          path: |
+            dist/Screen-Notes-macOS-universal.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    # Only tags create a release; manual runs just leave the artifact above.
+    # Only tags create a release; manual runs just leave the artifacts above.
     if: startsWith(github.ref, 'refs/tags/')
-    needs: windows
+    needs: [windows, linux, macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
+
+      - name: Combine checksums
+        run: |
+          set -eu
+          cat dist/Screen-Notes-Windows-x64/SHA256SUMS.txt \
+              dist/Screen-Notes-Linux-x64/SHA256SUMS.txt \
+              dist/Screen-Notes-macOS-universal/SHA256SUMS.txt \
+              > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -107,27 +253,81 @@ jobs:
           body: |
             ## Download
 
-            **`Screen-Notes-Windows-x64.exe`** is the whole application. There is no installer: download it and run it.
+            | Platform | File |
+            | --- | --- |
+            | Windows 10/11 (x64) | `Screen-Notes-Windows-x64.exe` |
+            | Linux (x64, X11) | `Screen-Notes-Linux-x64.tar.gz` |
+            | macOS 11+ (Apple silicon and Intel) | `Screen-Notes-macOS-universal.zip` |
 
-            1. Download the EXE from the assets below.
-            2. Windows SmartScreen will warn that the publisher is unknown. This build is not code-signed, so choose **More info** -> **Run anyway**.
-            3. Optionally verify the download against `SHA256SUMS.txt`:
+            Every file is the whole application. There is no installer and no
+            background service.
 
-               ```powershell
-               Get-FileHash .\Screen-Notes-Windows-x64.exe -Algorithm SHA256
-               Get-Content .\SHA256SUMS.txt
-               ```
+            ### Windows
 
-               The two hashes must match.
+            1. Download the EXE and run it.
+            2. SmartScreen warns that the publisher is unknown because the build
+               is not code-signed: choose **More info** -> **Run anyway**.
 
-            ## Requirements
+            ### Linux
 
-            - Windows 10 or 11, 64-bit.
-            - Notes are stored locally in `%APPDATA%\Screen Notes\screen-notes.db`. Nothing is sent anywhere.
+            ```bash
+            tar -xzf Screen-Notes-Linux-x64.tar.gz
+            ./Screen-Notes-Linux-x64/screen-notes
+            ```
 
-            ## Not included yet
+            Window positioning needs an **X11** session. Wayland forbids
+            applications from placing their own windows, so notes and the dock
+            cannot be positioned there. Runtime libraries and desktop-entry
+            instructions are in the `README.txt` inside the archive.
 
-            Linux and macOS builds. The window layer is still Win32-only, so those platforms need a native backend before they can ship. `docs/RELEASING.md` in the repository explains what that involves.
+            ### macOS
+
+            ```bash
+            unzip Screen-Notes-macOS-universal.zip
+            xattr -dr com.apple.quarantine "Screen Notes.app"
+            open "Screen Notes.app"
+            ```
+
+            The app is universal (Apple silicon and Intel) but **unsigned and
+            not notarized**, so Gatekeeper blocks the first launch. Either run
+            the `xattr` command above, or right-click the app, choose **Open**,
+            then **Open** again. Signing requires an Apple Developer account and
+            is not set up for this project.
+
+            ## Verify the download
+
+            `SHA256SUMS.txt` lists all three files. On macOS/Linux:
+
+            ```bash
+            sha256sum -c SHA256SUMS.txt   # shasum -a 256 -c on macOS
+            ```
+
+            On Windows:
+
+            ```powershell
+            Get-FileHash .\Screen-Notes-Windows-x64.exe -Algorithm SHA256
+            ```
+
+            ## Where notes live
+
+            - Windows: `%APPDATA%\Screen Notes\screen-notes.db`
+            - macOS: `~/Library/Application Support/Screen Notes/screen-notes.db`
+            - Linux: `$XDG_DATA_HOME/Screen Notes/screen-notes.db` (usually
+              `~/.local/share/Screen Notes/`)
+
+            Notes are local SQLite files. Nothing is sent anywhere.
+
+            ## Known limits
+
+            - The Linux and macOS builds are new. They are compiled and tested
+              on GitHub's runners, but the Windows build has had more real
+              desktop use; please report anything that misbehaves.
+            - macOS cards hide the native title bar and traffic lights, so window
+              controls are drawn by the app itself.
+            - Linux runs on X11 only, including XWayland under a Wayland session;
+              pure Wayland cannot position windows.
           files: |
             dist/Screen-Notes-Windows-x64/Screen-Notes-Windows-x64.exe
-            dist/Screen-Notes-Windows-x64/SHA256SUMS.txt
+            dist/Screen-Notes-Linux-x64/Screen-Notes-Linux-x64.tar.gz
+            dist/Screen-Notes-macOS-universal/Screen-Notes-macOS-universal.zip
+            dist/SHA256SUMS.txt

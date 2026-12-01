@@ -4,10 +4,12 @@
 
 # Screen Notes
 
-A compact, native Windows sticky-notes workspace built in Rust with GPUI. Notes live on your machine, stay instantly accessible, and restore exactly where you left them.
+A compact, native sticky-notes workspace for Windows, Linux and macOS, built in Rust with GPUI. Notes live on your machine, stay instantly accessible, and restore exactly where you left them.
 
 ![Rust](https://img.shields.io/badge/language-Rust-orange)
 ![Windows](https://img.shields.io/badge/platform-Windows-0078D6)
+![Linux](https://img.shields.io/badge/platform-Linux-FCC624)
+![macOS](https://img.shields.io/badge/platform-macOS-000000)
 ![GPUI](https://img.shields.io/badge/UI-GPUI-6f42c1)
 ![SQLite](https://img.shields.io/badge/storage-SQLite-003B57)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -18,7 +20,7 @@ A compact, native Windows sticky-notes workspace built in Rust with GPUI. Notes 
 
 ## Why Screen Notes
 
-Most note apps take over your screen or live in a browser tab. Screen Notes is deliberately small: a dock at the edge of your desktop, independent floating cards you can drop over any application, and a board that remembers everything in order. It is a real native Windows program, built on a layered architecture that keeps note identity, persistence, and animation testable without a GUI.
+Most note apps take over your screen or live in a browser tab. Screen Notes is deliberately small: a dock at the edge of your desktop, independent floating cards you can drop over any application, and a board that remembers everything in order. It is a real native desktop program, built on a layered architecture that keeps note identity, persistence, and animation testable without a GUI.
 
 ## Features
 
@@ -38,7 +40,7 @@ Most note apps take over your screen or live in a browser tab. Screen Notes is d
 
 | Area | Included |
 | --- | --- |
-| Platform | Native Windows desktop application |
+| Platform | Native desktop application for Windows, Linux (X11) and macOS |
 | UI | GPUI dock, floating note windows, editor, drawing surface, board, settings |
 | Data | Local SQLite persistence, migrations, autosave, crash-safe writes |
 | Editing | Rich text ranges, vector strokes, highlights, clipboard, undo and redo |
@@ -48,8 +50,8 @@ Most note apps take over your screen or live in a browser tab. Screen Notes is d
 
 ### Out of scope
 
-- Signed installers. Builds are published as plain executables attached to a GitHub Release; there is no installer and no code-signing certificate yet.
-- Linux and macOS builds. The window layer is Win32-only today, so those platforms need a native backend before they can ship.
+- Signed installers. Builds are published as plain executables, an app bundle and an archive attached to a GitHub Release; there is no installer, no Authenticode certificate and no Apple notarization yet.
+- Wayland window positioning. Wayland deliberately forbids applications from placing their own windows, so Linux support targets X11 sessions, including XWayland.
 - Floating contextual selection toolbar; formatting is keyboard and range-API driven.
 - Full visual verification of every advanced UI path in automated environments.
 - A mobile client: only the reusable layering exists today.
@@ -65,24 +67,41 @@ Dependencies point strictly inward: `app -> services -> domain`, `services -> st
 | `screen-notes-storage` | SQLite schema, migrations, transactional repositories, debounced autosave, cache invalidation |
 | `screen-notes-services` | Note lifecycle use cases and a permission boundary for future integrations |
 | `screen-notes-animation` | Deterministic minimize, restore, and expand state machines, interpolation, interruption, reduced motion |
-| `screen-notes-platform` | Win32 window handles, always-on-top, display geometry, DPI-aware coordinate conversion |
+| `screen-notes-platform` | Per-OS window backends (Win32, X11, Cocoa): window lookup by title, always-on-top, geometry, pointer state, clipboard |
 | `screen-notes-app` | GPUI windows and views: dock, note card, editor, drawing surface, board, settings |
 | `screen-notes` | Root binary: bootstrap, global state, shutdown, logging |
 
 ## Requirements
 
 - Rust stable toolchain, edition 2021. Install with rustup.
-- Windows 10 or 11; the platform adapter uses Win32 APIs.
+- Windows 10 or 11, Linux with an X11 session, or macOS 11 or newer.
 - Cargo, which ships with Rust. Dependencies are pinned by `Cargo.lock`.
 - No external database server is required; SQLite is bundled.
 
+Building on Linux additionally needs the X11, Wayland, font and Vulkan development packages used by GPUI:
+
+```bash
+sudo apt install build-essential pkg-config libfontconfig1-dev libfreetype-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+  libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libvulkan-dev libegl1-mesa-dev
+```
+
 ## Installation
 
-Prebuilt Windows builds are attached to a [GitHub Release](https://github.com/samm329-ui/Screen_Notes/releases/latest). Download `Screen-Notes-Windows-x64.exe`, verify it against the attached `SHA256SUMS.txt`, and run it. There is no installer; the file is the application. Windows SmartScreen warns about unsigned executables, so expect **More info → Run anyway**.
+Prebuilt builds for all three platforms are attached to a [GitHub Release](https://github.com/samm329-ui/Screen_Notes/releases/latest). Verify the download against the attached `SHA256SUMS.txt`.
+
+| Platform | File | First launch |
+| --- | --- | --- |
+| Windows 10/11 (x64) | `Screen-Notes-Windows-x64.exe` | SmartScreen warns about an unknown publisher: **More info → Run anyway** |
+| Linux (x64, X11) | `Screen-Notes-Linux-x64.tar.gz` | Extract and run `./Screen-Notes-Linux-x64/screen-notes` |
+| macOS 11+ (universal) | `Screen-Notes-macOS-universal.zip` | Unsigned and not notarized: right-click the app → **Open** → **Open**, or `xattr -dr com.apple.quarantine "Screen Notes.app"` |
+
+There is no installer; each file is the whole application. The Linux archive includes a desktop-entry file and a short README listing runtime libraries.
 
 Build from source instead:
 
-```powershell
+```bash
 git clone https://github.com/samm329-ui/Screen_Notes.git
 cd Screen_Notes
 cargo build --release
@@ -92,7 +111,7 @@ cargo run --release
 
 For a faster development loop:
 
-```powershell
+```bash
 cargo build
 cargo run
 ```
@@ -101,21 +120,24 @@ cargo run
 
 1. Launch the app. A compact dock appears at the right edge of the screen.
 2. Click New note to create a floating card over any application.
-3. Type directly in the card. Use Ctrl+B, Ctrl+I, and Ctrl+U for bold, italic, and underline.
+3. Type directly in the card. Use Ctrl+B, Ctrl+I, and Ctrl+U on Windows and Linux, or Command+B, Command+I, and Command+U on macOS, for bold, italic, and underline.
 4. Select the marker or highlighter tool to draw on the card; long notes scroll with the wheel or the draggable scrollbars.
 5. Minimize a card to send it to the board, then open Blackboard to browse and restore notes.
 6. Use Settings to change dock corner and inset, colours, font size, autosave, stroke settings, and reduced motion.
 
 ## Configuration and Data
 
-- Database: `%APPDATA%\Screen Notes\screen-notes.db`
-- The database and schema are created automatically on first launch, with forward migrations.
-- Window geometry, settings, folders, and note state are all persisted locally.
-- Reduced motion can be enabled in Settings for instant state transitions.
+Notes are one local SQLite database per user, in the platform's usual application data directory:
+
+- Windows: `%APPDATA%\Screen Notes\screen-notes.db`
+- macOS: `~/Library/Application Support/Screen Notes/screen-notes.db`
+- Linux: `$XDG_DATA_HOME/Screen Notes/screen-notes.db`, usually `~/.local/share/Screen Notes/screen-notes.db`
+
+The database and schema are created automatically on first launch, with forward migrations. Window geometry, settings, folders, and note state are all persisted locally; nothing is sent anywhere. Reduced motion can be enabled in Settings for instant state transitions.
 
 ## Testing
 
-```powershell
+```bash
 cargo test --workspace
 cargo check --workspace
 ```
@@ -134,6 +156,9 @@ The deterministic suite covers note identity, timestamp preservation, folder-del
 ## Roadmap and Known Limitations
 
 - Always-on-top, the board, and basket visuals are implemented and unit-tested, but were not fully verified in automated environments. The minimize animation and two-axis scrolling were verified by hand.
+- The Linux and macOS backends are new. Both compile and pass the test suite on GitHub's runners, and the Windows build has had the most real desktop use; report anything that misbehaves.
+- Linux window management needs an X11 session. Under a pure Wayland session the app runs, but the compositor refuses every move, resize and always-on-top request.
+- macOS builds are unsigned and not notarized, so Gatekeeper blocks the first launch. Cards hide the native title bar and traffic lights and draw their own window controls.
 - Windows DPI virtualization made some scripted header-button clicks unreliable during testing.
 - A contextual selection toolbar and an installer are not yet included.
 - LLM and MCP access is an architectural boundary, not an active integration.
@@ -150,6 +175,6 @@ Distributed under the MIT License. See `LICENSE` for the full text.
 
 ## Repository Metadata
 
-Description: A compact native Windows sticky-notes workspace built in Rust + GPUI, with rich text, vector drawing, folders, autosave and exact note restoration.
+Description: A compact native sticky-notes workspace for Windows, Linux and macOS, built in Rust + GPUI, with rich text, vector drawing, folders, autosave and exact note restoration.
 
-Topics: rust, rust-lang, gpui, sticky-notes, desktop-app, windows, productivity, notes, sqlite, native, text-editor, drawing, todo.
+Topics: rust, rust-lang, gpui, sticky-notes, desktop-app, windows, linux, macos, productivity, notes, sqlite, native, text-editor, drawing, todo.
