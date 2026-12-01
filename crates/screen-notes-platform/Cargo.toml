@@ -9,3 +9,9 @@ screen-notes-domain = { path = "../screen-notes-domain" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi"] }
+
+# Pinned, not used directly: `xattr 0.2.3` (pulled in by GPUI's zed-async-tar)
+# still references `libc::ENOATTR`, which libc dropped for Linux in 0.2.190.
+# Drop this pin once GPUI ships a newer xattr.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.189"
