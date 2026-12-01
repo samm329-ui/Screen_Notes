@@ -1,6 +1,6 @@
 [package]
 name = "screen-notes-storage"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "SQLite persistence and versioned migrations for Screen Notes"
 

@@ -4691,7 +4691,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "screen-notes"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gpui",
@@ -4702,14 +4702,14 @@ dependencies = [
 
 [[package]]
 name = "screen-notes-animation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "screen-notes-domain",
 ]
 
 [[package]]
 name = "screen-notes-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4723,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "screen-notes-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4733,7 +4733,7 @@ dependencies = [
 
 [[package]]
 name = "screen-notes-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cocoa 0.26.0",
  "libc",
@@ -4745,7 +4745,7 @@ dependencies = [
 
 [[package]]
 name = "screen-notes-services"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "screen-notes-domain",
@@ -4754,7 +4754,7 @@ dependencies = [
 
 [[package]]
 name = "screen-notes-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
