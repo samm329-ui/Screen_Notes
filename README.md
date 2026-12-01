@@ -43,7 +43,8 @@ Most note apps take over your screen or live in a browser tab. Screen Notes is d
 
 ### Out of scope
 
-- Installer or packaged distribution; build from source instead.
+- Signed installers. Builds are published as plain executables attached to a GitHub Release; there is no installer and no code-signing certificate yet.
+- Linux and macOS builds. The window layer is Win32-only today, so those platforms need a native backend before they can ship.
 - Floating contextual selection toolbar; formatting is keyboard and range-API driven.
 - Full visual verification of every advanced UI path in automated environments.
 - A mobile client: only the reusable layering exists today.
@@ -71,6 +72,10 @@ Dependencies point strictly inward: `app -> services -> domain`, `services -> st
 - No external database server is required; SQLite is bundled.
 
 ## Installation
+
+Prebuilt Windows builds are attached to every GitHub Release. Download `Screen-Notes-Windows-x64.exe`, verify it against the attached `SHA256SUMS.txt`, and run it. There is no installer; the file is the application. Windows SmartScreen warns about unsigned executables, so expect **More info → Run anyway**.
+
+Build from source instead:
 
 ```powershell
 git clone https://github.com/samm329-ui/Screen_Notes.git
@@ -119,6 +124,7 @@ The deterministic suite covers note identity, timestamp preservation, folder-del
 - `docs/sticky-notes/FINAL_IMPLEMENTATION_REPORT.md` - honest feature-by-feature report
 - `docs/sticky-notes/` - data model, persistence, window management, animation engine, mobile portability, and LLM/MCP boundary notes
 - `docs/production/` and `docs/production-qa/` - production and QA reports
+- `docs/RELEASING.md` - how a tag becomes a downloadable build, and why signing matters
 
 ## Roadmap and Known Limitations
 
