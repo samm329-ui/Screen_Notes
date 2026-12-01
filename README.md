@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Screen Notes logo: a black rounded square holding a yellow sticky note with a mint highlight stripe and a pen nib" width="96" height="96">
+</p>
+
 # Screen Notes
 
 A compact, native Windows sticky-notes workspace built in Rust with GPUI. Notes live on your machine, stay instantly accessible, and restore exactly where you left them.
