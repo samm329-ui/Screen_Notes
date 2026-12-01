@@ -104,6 +104,30 @@ jobs:
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
+          body: |
+            ## Download
+
+            **`Screen-Notes-Windows-x64.exe`** is the whole application. There is no installer: download it and run it.
+
+            1. Download the EXE from the assets below.
+            2. Windows SmartScreen will warn that the publisher is unknown. This build is not code-signed, so choose **More info** -> **Run anyway**.
+            3. Optionally verify the download against `SHA256SUMS.txt`:
+
+               ```powershell
+               Get-FileHash .\Screen-Notes-Windows-x64.exe -Algorithm SHA256
+               Get-Content .\SHA256SUMS.txt
+               ```
+
+               The two hashes must match.
+
+            ## Requirements
+
+            - Windows 10 or 11, 64-bit.
+            - Notes are stored locally in `%APPDATA%\Screen Notes\screen-notes.db`. Nothing is sent anywhere.
+
+            ## Not included yet
+
+            Linux and macOS builds. The window layer is still Win32-only, so those platforms need a native backend before they can ship. `docs/RELEASING.md` in the repository explains what that involves.
           files: |
             dist/Screen-Notes-Windows-x64/Screen-Notes-Windows-x64.exe
             dist/Screen-Notes-Windows-x64/SHA256SUMS.txt
