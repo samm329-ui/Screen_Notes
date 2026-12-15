@@ -16,6 +16,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Project documentation, architecture notes, and QA reports.
 - MIT license and GitHub community health files.
 
+### Fixed
+
+- Windows builds now statically link the MSVC CRT, so the single exe no longer needs the VC++ Redistributable (`VCRUNTIME140.dll`) on a clean Windows install.
+- Windows startup failures are now shown in a dialog and recorded in `screen-notes.log` instead of exiting silently when the exe is double-clicked (issue #2).
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

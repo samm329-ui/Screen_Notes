@@ -20,6 +20,26 @@ pub fn primary_display() -> DisplayInfo {
 /// preparation is needed. Present so the app can call this on every platform.
 pub fn make_card_window(_title: &str) {}
 
+/// Shows a modal error dialog. Startup failures happen before GPUI creates
+/// any window and this binary owns no console, so without a dialog a failed
+/// launch looks exactly like "nothing happened" when double-clicked.
+pub fn show_error_dialog(title: &str, message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+    };
+
+    let title = windows::core::HSTRING::from(title);
+    let message = windows::core::HSTRING::from(message);
+    unsafe {
+        MessageBoxW(
+            None,
+            &message,
+            &title,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
 /// Applies native always-on-top to a window identified by its unique title.
 /// Returns false when no matching window exists, so callers can report the
 /// limitation rather than pretend the pin succeeded.

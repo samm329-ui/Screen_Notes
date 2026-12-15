@@ -37,6 +37,13 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
+      - name: Verify the CRT is statically linked
+        run: |
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target/release/screen-notes.exe"))
+          if ($text.Contains("VCRUNTIME140.dll")) {
+            throw "screen-notes.exe imports VCRUNTIME140.dll; link the CRT statically (.cargo/config.toml)"
+          }
+
       - name: Package
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null

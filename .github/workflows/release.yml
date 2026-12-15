@@ -45,6 +45,13 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
+      - name: Verify the CRT is statically linked
+        run: |
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("target/release/screen-notes.exe"))
+          if ($text.Contains("VCRUNTIME140.dll")) {
+            throw "screen-notes.exe imports VCRUNTIME140.dll; link the CRT statically (.cargo/config.toml)"
+          }
+
       - name: Package
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -269,6 +276,8 @@ jobs:
             1. Download the EXE and run it.
             2. SmartScreen warns that the publisher is unknown because the build
                is not code-signed: choose **More info** -> **Run anyway**.
+            3. If it does not start, check `%APPDATA%\Screen Notes\screen-notes.log`
+               — startup failures are recorded there and shown in a dialog.
 
             ### Linux
 

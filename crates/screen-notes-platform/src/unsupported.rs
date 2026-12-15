@@ -10,6 +10,10 @@ pub fn primary_display() -> DisplayInfo {
 
 pub fn make_card_window(_title: &str) {}
 
+/// No dialog backend on this platform; the app layer writes startup
+/// failures to the log file before calling this.
+pub fn show_error_dialog(_title: &str, _message: &str) {}
+
 pub fn set_always_on_top(_title: &str, _enabled: bool) -> bool {
     false
 }

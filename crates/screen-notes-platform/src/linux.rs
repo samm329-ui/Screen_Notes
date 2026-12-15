@@ -324,6 +324,10 @@ pub fn primary_display() -> DisplayInfo {
 /// X11 clients draw their own chrome already, so there is nothing to strip.
 pub fn make_card_window(_title: &str) {}
 
+/// No dialog backend on Linux yet; the app layer writes startup failures to
+/// the log file before calling this.
+pub fn show_error_dialog(_title: &str, _message: &str) {}
+
 /// Sets `_NET_WM_STATE_ABOVE`, the EWMH request every major window manager
 /// understands. Returns false when the request could not be delivered.
 pub fn set_always_on_top(title: &str, enabled: bool) -> bool {

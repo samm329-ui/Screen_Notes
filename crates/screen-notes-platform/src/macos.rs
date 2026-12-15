@@ -152,6 +152,10 @@ pub fn make_card_window(title: &str) {
     }
 }
 
+/// No dialog backend on macOS yet; the app layer writes startup failures to
+/// the log file before calling this.
+pub fn show_error_dialog(_title: &str, _message: &str) {}
+
 /// Raises the window to the floating layer, above normal windows but below
 /// system panels. Returns false when the window is gone.
 pub fn set_always_on_top(title: &str, enabled: bool) -> bool {

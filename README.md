@@ -99,6 +99,8 @@ Prebuilt builds for all three platforms are attached to a [GitHub Release](https
 
 There is no installer; each file is the whole application. The Linux archive includes a desktop-entry file and a short README listing runtime libraries.
 
+If the Windows exe appears to do nothing on first launch, read `%APPDATA%\Screen Notes\screen-notes.log`: startup failures are recorded there and shown in a dialog instead of failing silently. SmartScreen still warns about the unknown publisher — choose **More info → Run anyway**.
+
 Build from source instead:
 
 ```bash

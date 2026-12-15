@@ -3763,7 +3763,84 @@ fn database_path() -> std::path::PathBuf {
     }
 }
 
+/// Appends one entry to `path`, creating it if needed. Returns false when
+/// the file cannot be written (for example its directory is blocked).
+fn append_startup_log(path: &std::path::Path, message: &str) -> bool {
+    use std::io::Write;
+
+    let unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let entry = format!("\n--- Screen Notes (unix_time {unix_seconds}) ---\n{message}\n");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(entry.as_bytes()))
+        .is_ok()
+}
+
+/// Candidate log locations, best first: next to the database, then the
+/// system temp directory. The fallback matters when the data directory
+/// itself is what failed to be created.
+fn startup_log_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(root) = data_root() {
+        paths.push(root.join("Screen Notes").join("screen-notes.log"));
+    }
+    paths.push(std::env::temp_dir().join("screen-notes.log"));
+    paths
+}
+
+fn write_startup_log(message: &str) {
+    for path in startup_log_paths() {
+        if append_startup_log(&path, message) {
+            return;
+        }
+    }
+}
+
+/// GPUI startup panics (for example no usable Direct3D device) used to kill
+/// the process with the message lost on the invisible console. Record them
+/// in the startup log, then run the previous hook so console builds still
+/// print as before.
+fn install_panic_logger() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            text.to_string()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "unknown panic".to_string()
+        };
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        write_startup_log(&format!("panic at {location}: {payload}"));
+        previous(info);
+    }));
+}
+
 pub fn run() -> Result<()> {
+    install_panic_logger();
+    match run_inner() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // A GUI-subsystem binary owns no console, so stderr alone made
+            // every startup failure look like "nothing happened" when the
+            // exe was double-clicked (issue #2). Log it and show it.
+            let report = format!("Screen Notes failed to start: {error:#}");
+            write_startup_log(&report);
+            screen_notes_platform::show_error_dialog("Screen Notes", &report);
+            Err(error)
+        }
+    }
+}
+
+fn run_inner() -> Result<()> {
     let path = database_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -3908,6 +3985,23 @@ mod tests {
             bold_bytes, 4,
             "a bold span must render bold even when it is not selected"
         );
+    }
+
+    #[test]
+    fn startup_log_appends_and_reports_unwritable_paths() {
+        let path = std::env::temp_dir()
+            .join(format!("screen-notes-log-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(crate::append_startup_log(&path, "first failure"));
+        assert!(crate::append_startup_log(&path, "second failure"));
+        let contents = std::fs::read_to_string(&path).expect("log readable");
+        assert!(contents.contains("first failure"));
+        assert!(contents.contains("second failure"));
+        let _ = std::fs::remove_file(&path);
+        // Parent segment does not exist as a directory: must report failure
+        // instead of panicking, so callers can fall back to another path.
+        let blocked = path.join("child.log");
+        assert!(!crate::append_startup_log(&blocked, "never written"));
     }
 }
 

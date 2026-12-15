@@ -1,0 +1,8 @@
+# Statically link the MSVC CRT so the single-file Windows build runs on a
+# clean Windows install without the VC++ Redistributable
+# (VCRUNTIME140.dll / api-ms-win-crt-*). The `cc` crate reads
+# CARGO_CFG_TARGET_FEATURE in C dependency build scripts (bundled SQLite,
+# ring) and passes /MT instead of /MD, so this one flag covers Rust and C
+# code alike. CI verifies the shipped exe has no dynamic CRT imports.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
