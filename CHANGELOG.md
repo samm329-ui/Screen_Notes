@@ -16,6 +16,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Project documentation, architecture notes, and QA reports.
 - MIT license and GitHub community health files.
 
+## [0.2.1] - 2026-12-15
+
 ### Fixed
 
 - Windows builds now statically link the MSVC CRT, so the single exe no longer needs the VC++ Redistributable (`VCRUNTIME140.dll`) on a clean Windows install.
